@@ -12,6 +12,10 @@ on:
   schedule:
     - cron: '0 5 * * 1'
 
+# Nothing here writes to the repository, so nothing here is given a token that can.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -70,13 +74,113 @@ jobs:
       - name: The server image builds
         run: docker build --target server -t braid-server-stage .
 
-  # The tests that need a GPU, which is why they are not in the job above.
+  # The quick start, typed the way a reader types it.
+  #
+  # It did not work for a while -- the server refuses to listen beyond loopback
+  # without a token, and the README's command asked it to -- and nothing could
+  # notice, because no job ever ran it.
+  quickstart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash # with pipefail, which the default shell does not have
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+
+      - name: The first command in the README, as it is written there
+        run: |
+          command=$(grep -m1 -E '^go run ./cmd/braid( |$)' README.md)
+          echo "running: $command"
+          eval "$command" &
+          for _ in $(seq 60); do
+            curl -sf http://127.0.0.1:8080/readyz && break
+            sleep 1
+          done
+          curl -sfN http://127.0.0.1:8080/v1/generate \
+            -d '{"prompt":"the engine ","max_tokens":8}' | tee stream.txt
+          test "$(grep -c '^event: token' stream.txt)" -eq 8
+          grep -q '^event: done' stream.txt
+
+      - name: And the load generator against it
+        run: go run ./cmd/braidload -concurrency 1,8 -requests 16 -max-tokens 10
+
+  # The worker, compiled and run on every push, without a card.
+  #
+  # For a long time no push compiled a line of engine/*.cpp, and the badge was
+  # green about a program that had not been built. The engine has a CPU backend,
+  # so everything about the worker except the kernels can be held to account here:
+  # the protocol, the cache's bookkeeping, a worker killed halfway.
+  #
+  # The checkpoint is an untrained one, since training takes a card and half an
+  # hour. That is enough because these tests compare one way of computing the model
+  # with another -- cached with recomputed, one worker with its replacement -- and
+  # never look at what it says.
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash # with pipefail, which the default shell does not have
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+
+      - name: Build it for a CPU
+        run: |
+          cmake -B build -S engine -DCMAKE_BUILD_TYPE=Release -DBRAID_CUDA=OFF
+          cmake --build build -j "$(nproc)" --target \
+            braid_worker braid_train braid_test_cached braid_test_masks
+
+      - name: A checkpoint that has learned nothing
+        run: |
+          mkdir -p models
+          ./build/braid_train . models/charlm 0
+
+      - name: The C++ side's own tests
+        run: |
+          ./build/braid_test_masks
+          ./build/braid_test_cached models/charlm
+
+      # Named one by one, because the rest of the suite is sized for a card. A
+      # test that skips here means the two variables did not reach it, which looks
+      # exactly like a pass, so it is a failure.
+      - name: The server's tests, against the worker
+        run: |
+          export BRAID_WORKER="$PWD/build/braid_worker" BRAID_MODEL="$PWD/models/charlm"
+          go test -v -count=1 -timeout 15m -p 1 -run "$(paste -sd'|' <<'TESTS'
+          TestTheCacheAgreesWithRecomputing
+          TestTheCacheAgreesAtTheEndOfTheContext
+          TestARowWithoutASlotDoesNotCostTheOthersTheirs
+          TestTheWorkerOutlivesARefusal
+          TestTheWorkerRefusesAFrameAboveItsBounds
+          TestARecycledSlotOnTheRealModel
+          TestAKilledWorkerLosesItsCacheAndNotItsAnswer
+          TestAPoolOfOneStillServes
+          TestTheWorkerAgreesAboutTheWindow
+          TESTS
+          )" ./internal/backend ./internal/sched | tee worker.log
+          if grep -q -- '--- SKIP' worker.log; then
+            echo "a test that needs the worker did not get one"
+            exit 1
+          fi
+
+  # The tests that need a GPU, which is why they are not in the jobs above.
   #
   # Nothing in the free runner fleet has one, so this job is manual and expects
   # a self-hosted runner labelled `gpu`. Until one is registered it does not run
-  # at all -- and it is worth being blunt about what that means: the divergence
-  # measurements, the chaos harness and the failover-with-a-warm-cache check all
-  # run on one desk, and the green badge on the job above does not cover them.
+  # at all -- and it is worth being blunt about what that means: every CUDA
+  # kernel, the divergence measurements and the chaos harness at full size run on
+  # one desk, and the green badges above do not cover them.
   #
   # workflow_dispatch only, deliberately. A `push` trigger with no matching
   # runner queues forever and reports as pending, which is worse than not
@@ -215,7 +319,7 @@ jobs:
           echo "shell: $BASH"
           cmake --version
           cmake -B build -S engine -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target braid_worker braid_train braid_test_cached
+          cmake --build build --target braid_worker braid_train braid_test_cached braid_test_masks
 
       # The checkpoint lives outside the workspace and survives between runs.
       #

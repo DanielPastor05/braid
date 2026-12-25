@@ -12,6 +12,11 @@
 //   braid_train <repo-root> <out-prefix> [steps]
 //
 // writes <out-prefix>.bin (the weights) and <out-prefix>.vocab (the alphabet).
+//
+// Zero steps writes the model as it was initialised. It has nothing to say, and it
+// has every tensor the real one has, which is all that the tests that compare one
+// way of computing it with another need. It takes seconds where the real one takes
+// half an hour on a card, and CI has no card.
 
 #include "charmodel.hpp"
 
@@ -92,7 +97,16 @@ int main(int argc, char** argv) {
     }
     const std::string repo = argv[1];
     const std::string prefix = argv[2];
-    const int steps = argc > 3 ? std::atoi(argv[3]) : 1500;
+    int steps = 1500;
+    if (argc > 3) {
+        char* end = nullptr;
+        const long asked = std::strtol(argv[3], &end, 10);
+        if (end == argv[3] || *end != '\0' || asked < 0 || asked > 1000000) {
+            std::cerr << "not a number of steps: " << argv[3] << "\n";
+            return 2;
+        }
+        steps = static_cast<int>(asked);
+    }
 
     engine::manual_seed(42);
 
@@ -162,7 +176,7 @@ int main(int argc, char** argv) {
     // this uses it rather than hand-tuning a constant.
     engine::optim::Adam opt(model.parameters(), 3e-4f);
     engine::optim::WarmupCosineLR schedule(opt, static_cast<std::size_t>(steps) / 20,
-                                           static_cast<std::size_t>(steps), 1e-5f);
+                                           static_cast<std::size_t>(std::max(steps, 1)), 1e-5f);
     const engine::Tensor mask = engine::nn::causal_mask(braid::kSeqLen);
     engine::Tensor ids({kBatch, braid::kSeqLen}, 0.0f, false);
     std::vector<std::size_t> targets;
