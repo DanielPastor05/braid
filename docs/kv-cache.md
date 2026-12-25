@@ -86,9 +86,11 @@ What changes is the remedy. Launch-bound would point at CUDA graphs, which can
 recover 0.32 ms and no more; kernel-bound at small shapes points at fusing them.
 
 Nsight counts 165 `cudaLaunchKernel` calls a step where the engine's own counter
-reports 177. The twelve are not memsets and not failed launches, and they are
-unexplained. The tables in these pages still print the engine's number, because that is
-what the column has always meant.
+reported 177. The twelve were LayerNorms: the model has two in each of its six blocks, and
+the engine counted each one twice.
+[That is fixed](https://github.com/DanielPastor05/cpp-ai-engine/pull/14) and the counter
+says 165 now. The tables in these pages were recorded before, so theirs is still the old
+number.
 
 **Reproducing it.** The benchmark takes an optional batch and window so it runs
 one point instead of the sweep — a profiler attributes kernels to a process, and
