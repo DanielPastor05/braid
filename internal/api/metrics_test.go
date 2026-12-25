@@ -3,11 +3,13 @@ package api
 import (
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DanielPastor05/braid/internal/backend"
 	"github.com/DanielPastor05/braid/internal/sched"
@@ -82,7 +84,15 @@ func parseExposition(t *testing.T, body string) map[string]float64 {
 	// Every sample must have been declared, and every declaration must have a
 	// sample. A TYPE line for a name that never appears is the classic way a
 	// hand-written exporter drifts.
-	for name := range samples {
+	sampled := map[string]bool{}
+	for series := range samples {
+		name, _, _ := strings.Cut(series, "{")
+		for _, suffix := range []string{"_bucket", "_sum", "_count"} {
+			if family, ok := strings.CutSuffix(name, suffix); ok && declaredType[family] == "histogram" {
+				name = family
+			}
+		}
+		sampled[name] = true
 		if declaredType[name] == "" {
 			t.Errorf("%s has a sample but no TYPE", name)
 		}
@@ -90,16 +100,55 @@ func parseExposition(t *testing.T, body string) map[string]float64 {
 			t.Errorf("%s has a sample but no HELP", name)
 		}
 	}
-	for name := range declaredType {
-		if _, ok := samples[name]; !ok {
+	for name, kind := range declaredType {
+		if !sampled[name] {
 			t.Errorf("%s was declared but never sampled", name)
+		}
+		if kind == "histogram" {
+			checkHistogram(t, name, body, samples)
 		}
 	}
 	return samples
 }
 
+// checkHistogram holds one histogram to what a scraper computes quantiles from:
+// bounds that rise, counts that never fall, and a last bucket that has no bound
+// and holds everything.
+func checkHistogram(t *testing.T, name, body string, samples map[string]float64) {
+	t.Helper()
+	bound, count := math.Inf(-1), 0.0
+	for _, line := range strings.Split(body, "\n") {
+		rest, ok := strings.CutPrefix(line, name+`_bucket{le="`)
+		if !ok {
+			continue
+		}
+		le, value, ok := strings.Cut(rest, `"} `)
+		if !ok {
+			t.Errorf("%s: a bucket that is not le and a value: %q", name, line)
+			continue
+		}
+		b, err1 := strconv.ParseFloat(le, 64)
+		n, err2 := strconv.ParseFloat(value, 64)
+		if err1 != nil || err2 != nil || b <= bound || n < count {
+			t.Errorf("%s: bucket %q after one of le=%g holding %g", name, line, bound, count)
+		}
+		bound, count = b, n
+	}
+	if !math.IsInf(bound, 1) {
+		t.Errorf("%s: the last bucket is le=%g and not +Inf", name, bound)
+	}
+	if total, ok := samples[name+"_count"]; !ok || total != count {
+		t.Errorf("%s: _count is %g and the buckets hold %g", name, total, count)
+	}
+	if _, ok := samples[name+"_sum"]; !ok {
+		t.Errorf("%s has no _sum", name)
+	}
+}
+
 func TestMetricsAreValidExposition(t *testing.T) {
-	srv := serve(t, sched.Config{MaxBatch: 4, QueueDepth: 8, MaxTokensLimit: 64}, nil)
+	// A step long enough for a coarse clock to see.
+	srv := serve(t, sched.Config{MaxBatch: 4, QueueDepth: 8, MaxTokensLimit: 64},
+		func(m *backend.Mock) { m.Base = 3 * time.Millisecond })
 
 	// Generate something, so the counters are not all zero and the step timings
 	// have a step to report.
@@ -136,6 +185,24 @@ func TestMetricsAreValidExposition(t *testing.T) {
 		}
 	}
 
+	// One request of five tokens: one wait, one first token, four gaps after it
+	// and one end.
+	for name, want := range map[string]float64{
+		"braid_queue_seconds_count":          1,
+		"braid_first_token_seconds_count":    1,
+		"braid_between_tokens_seconds_count": 4,
+		"braid_request_seconds_count":        1,
+	} {
+		if got, ok := samples[name]; !ok || got != want {
+			t.Errorf("%s is %g, want %g", name, got, want)
+		}
+	}
+	for _, name := range []string{"braid_first_token_seconds_sum", "braid_request_seconds_sum"} {
+		if samples[name] <= 0 {
+			t.Errorf("%s is %g after a completed generation", name, samples[name])
+		}
+	}
+
 	if samples["braid_tokens_total"] != 5 {
 		t.Errorf("braid_tokens_total is %g after asking for 5 tokens", samples["braid_tokens_total"])
 	}
@@ -145,6 +212,8 @@ func TestMetricsAreValidExposition(t *testing.T) {
 		"braid_requests_rejected_total",
 		"braid_requests_failed_total",
 		"braid_step_errors_total",
+		"braid_requests_waiting",
+		"braid_requests_running",
 	} {
 		if _, ok := samples[name]; !ok {
 			t.Errorf("%s is missing at zero", name)
@@ -221,4 +290,48 @@ func get(t *testing.T, srv *httptest.Server, path string) (string, string) {
 		t.Fatalf("reading %s: %v", path, err)
 	}
 	return string(body), resp.Header.Get("Content-Type")
+}
+
+// timedMock is a backend that can say where its steps' time went.
+type timedMock struct{ *backend.Mock }
+
+func (timedMock) Timings() backend.Timings {
+	return backend.Timings{
+		Steps: 4, Wall: 2 * time.Second, Build: time.Millisecond, Forward: 1500 * time.Millisecond,
+		Copy: 100 * time.Millisecond, Sample: 50 * time.Millisecond, Kernels: 700, ToDevice: 8, ToHost: 4,
+		Refills: 3,
+	}
+}
+
+// TestStepTimesAreTotals: a mean since start is a number an hour of slow steps
+// cannot move, and two servers' means cannot be added. Totals divide over any
+// window and any number of servers.
+func TestStepTimesAreTotals(t *testing.T) {
+	be := timedMock{backend.NewMock()}
+	s, err := sched.New(be, sched.Config{MaxBatch: 1, QueueDepth: 1, MaxTokensLimit: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	srv := httptest.NewServer(New(s, be, slog.New(slog.NewTextHandler(io.Discard, nil))).Routes())
+	t.Cleanup(srv.Close)
+
+	body, _ := get(t, srv, "/metrics")
+	samples := parseExposition(t, body)
+	for name, want := range map[string]float64{
+		"braid_worker_steps_total":                        4,
+		"braid_step_wall_seconds_total":                   2,
+		`braid_step_phase_seconds_total{phase="build"}`:   0.001,
+		`braid_step_phase_seconds_total{phase="forward"}`: 1.5,
+		`braid_step_phase_seconds_total{phase="copy"}`:    0.1,
+		`braid_step_phase_seconds_total{phase="sample"}`:  0.05,
+		"braid_kernels_total":                             700,
+		"braid_copies_to_device_total":                    8,
+		"braid_copies_to_host_total":                      4,
+		"braid_cache_refills_total":                       3,
+	} {
+		if got, ok := samples[name]; !ok || got != want {
+			t.Errorf("%s is %g, want %g", name, got, want)
+		}
+	}
 }

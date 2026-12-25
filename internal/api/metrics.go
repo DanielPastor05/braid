@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/DanielPastor05/braid/internal/backend"
+	"github.com/DanielPastor05/braid/internal/sched"
 )
 
 // The Prometheus text format, written by hand.
@@ -20,8 +22,8 @@ import (
 // What is deliberately *not* exported: the percentiles from /stats. Prometheus
 // cannot aggregate a pre-computed quantile -- averaging two p99s gives a number
 // that is not a percentile of anything -- so exporting them would produce
-// dashboards that are wrong in a way nobody notices. The latency histogram below
-// is the aggregatable form, and /stats keeps the exact percentiles for a human
+// dashboards that are wrong in a way nobody notices. The histograms below are the
+// form that does aggregate, and /stats keeps the exact percentiles for a human
 // reading one server.
 func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	var b strings.Builder
@@ -43,6 +45,21 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	counter("braid_step_errors_total", "Forward passes the backend refused.", snap.StepErrors)
 	counter("braid_sequences_advanced_total", "Sequences advanced, summed over steps.", snap.Advanced)
 	counter("braid_tokens_total", "Tokens generated.", snap.Tokens)
+
+	// How much work there is, as opposed to how much there has been. The first is
+	// the one to scale on.
+	gauge("braid_requests_waiting", "Requests accepted and not started.", float64(snap.Waiting))
+	gauge("braid_requests_running", "Requests in the batch.", float64(snap.Running))
+
+	waits := s.sched.Latencies()
+	writeHistogram(&b, "braid_queue_seconds",
+		"Time in the queue, of every request that left it, to start or not.", &waits.Queue)
+	writeHistogram(&b, "braid_first_token_seconds",
+		"Time from being accepted to the first token.", &waits.FirstToken)
+	writeHistogram(&b, "braid_between_tokens_seconds",
+		"Time between one token of a request and the next.", &waits.BetweenTokens)
+	writeHistogram(&b, "braid_request_seconds",
+		"Time from being accepted to the last token, of requests that got it.", &waits.Request)
 
 	// The one number that says whether any of this worked. At 1.0 the server is
 	// doing what serving one request at a time does, with more code.
@@ -83,10 +100,6 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 		float64(snap.FreeSlots))
 	gauge("braid_cache_slots", "Cache slots that exist.", float64(snap.CacheSlots))
 
-	if l := snap.Latency; l.Samples > 0 {
-		gauge("braid_latency_samples", "Completions in the latency window.", float64(l.Samples))
-	}
-
 	if t, ok := s.backend.(timed); ok {
 		writeStepTimings(&b, t.Timings())
 	}
@@ -104,30 +117,47 @@ func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(b.String()))
 }
 
-// writeStepTimings exports where a step's time went, as gauges of milliseconds
-// per step rather than as totals.
-//
-// A total would be the more Prometheus-shaped choice -- counters divide cleanly
-// over a range -- but the worker reports these already averaged and the sum it
-// averages is not exposed. Turning an average back into a total would be
-// inventing precision, so they stay gauges and the HELP says so.
+// writeStepTimings exports where the steps' time went, as totals: a rate of one
+// over a rate of another is the mean over whatever window was asked about, and it
+// can be summed over servers first. /stats has the means since start.
 func writeStepTimings(b *strings.Builder, t backend.Timings) {
-	if t.Steps == 0 {
-		return
+	counter := func(name, help string, value float64) {
+		fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s counter\n%s %g\n", name, help, name, name, value)
 	}
-	gauge := func(name, help string, value float64) {
-		fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, value)
+	counter("braid_worker_steps_total", "Steps a worker answered, which the totals below are over.",
+		float64(t.Steps))
+	// The phases are the worker's own account and this is the wall clock around the
+	// call, so what is missing from their sum is the process boundary: two writes,
+	// two reads and the serialising at each end.
+	counter("braid_step_wall_seconds_total", "Wall time of those steps, seen from the server.",
+		t.Wall.Seconds())
+
+	const phases = "braid_step_phase_seconds_total"
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s counter\n", phases,
+		"Time in each phase of those steps, seen from the worker.", phases)
+	for _, p := range []struct {
+		name  string
+		spent time.Duration
+	}{
+		{"build", t.Build}, {"forward", t.Forward}, {"copy", t.Copy}, {"sample", t.Sample},
+	} {
+		fmt.Fprintf(b, "%s{phase=%q} %g\n", phases, p.name, p.spent.Seconds())
 	}
-	gauge("braid_step_wall_ms", "Wall time of a step, averaged since start.", t.WallMS)
-	gauge("braid_step_forward_ms", "The model's own time, averaged since start.", t.ForwardMS)
-	gauge("braid_step_copy_ms", "Pulling the logits off the device, averaged.", t.CopyMS)
-	gauge("braid_step_sample_ms", "Softmax and inverse CDF, averaged.", t.SampleMS)
-	// Wall minus what the worker reports of itself. It can be negative when a
-	// step is short enough that two clocks disagree, and it is exported as
-	// measured rather than clamped, because a negative here means the
-	// measurement is wrong and that is worth seeing on a graph.
-	gauge("braid_step_pipe_ms", "The process boundary: wall time minus the worker's own accounting.", t.PipeMS)
-	gauge("braid_step_kernels", "CUDA kernels a forward launched, averaged.", t.KernelsPerStep)
-	gauge("braid_step_to_device", "Host-to-device copies per step.", t.ToDevicePerStep)
-	gauge("braid_step_to_host", "Device-to-host copies per step.", t.ToHostPerStep)
+
+	counter("braid_kernels_total", "CUDA kernels launched.", float64(t.Kernels))
+	counter("braid_copies_to_device_total", "Host-to-device copies.", float64(t.ToDevice))
+	counter("braid_copies_to_host_total", "Device-to-host copies.", float64(t.ToHost))
+	// One per sequence is what admission costs. More than that is a cache being
+	// thrown away.
+	counter("braid_cache_refills_total", "Rows whose cache was rebuilt from their window.", float64(t.Refills))
+}
+
+func writeHistogram(b *strings.Builder, name, help string, h *sched.Histogram) {
+	snap := h.Snapshot()
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
+	for i, bound := range snap.Bounds {
+		fmt.Fprintf(b, "%s_bucket{le=\"%g\"} %d\n", name, bound, snap.Cumulative[i])
+	}
+	fmt.Fprintf(b, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %g\n%s_count %d\n",
+		name, snap.Count, name, snap.Sum, name, snap.Count)
 }
