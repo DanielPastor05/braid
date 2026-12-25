@@ -244,9 +244,9 @@ std::string read_file(const std::string& path) {
 // cache makes kernels smaller rather than fewer while adding a gather to pay for. That
 // was measured at twenty-nine positions and applied at every length, so one caller
 // asking for nine hundred tokens had all of them recomputed. Through the cache a step
-// costs the same at any length, 3 ms on an RTX 5070 Ti Laptop, and recomputing goes
-// from under that at 32 positions to 6 ms at 256 and 17 at 1 000. They cross between
-// 48 and 64.
+// costs the same at any length, 3 ms on an RTX 5070 Ti Laptop, and recomputing costs
+// that up to about 64 positions, 6 ms at 256 and 17 at 1 000. docs/kv-cache.md has the
+// table.
 //
 // Nor should one that fills the context. Its window slides on every step, so nothing
 // cached is where it was and all of it would be rebuilt.

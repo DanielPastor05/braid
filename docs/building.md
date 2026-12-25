@@ -16,6 +16,9 @@ cmake -B build -S engine -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build bu
 ./build/braid_train . models/charlm 6000
 ```
 
+The engine compiles its kernels for `86`, a 30-series card. For another one, add its own
+number, such as `-DCMAKE_CUDA_ARCHITECTURES=120` for a 50-series.
+
 **Without a card**, `-DBRAID_CUDA=OFF` builds the same worker on the engine's CPU backend.
 It is far too slow to measure and right in every other respect. Training is out of the
 question there, and zero steps writes a checkpoint that has learned nothing, which is

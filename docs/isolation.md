@@ -44,13 +44,25 @@ kernel. The rate below was re-measured after that change, and it did not move.
 | 32 | 5 000 | 0 |
 
 **That was measured with the cache off**, which is not how the server runs. The test now
-does every size both ways, recomputing and through the cache, and the long run with the
-cache on has not been made on a card yet.
+does every size both ways, and on an RTX 5070 Ti Laptop, through the cache, with rows of
+up to 128 positions:
 
-Zero observations is not a rate of zero. By the rule of three, 0 in 25 000 puts
+| batch | trials | diverged |
+|---|---|---|
+| 2 | 1 000 | 0 |
+| 4 | 1 000 | 0 |
+| 8 | 1 000 | 0 |
+| 16 | 1 000 | 0 |
+| 32 | 1 000 | 0 |
+
+The default run, a hundred trials a size with rows of up to the whole context, found none
+either way.
+
+Zero observations is not a rate of zero. By the rule of three, 0 in 5 000 leaves room for
+one token in seventeen hundred through the cache, and 0 in 25 000 without it puts
 the 95% upper bound at **1.2 × 10⁻⁴** — about one flipped token in eight
 thousand at worst, and possibly none at all. Raise `BRAID_DIVERGENCE_TRIALS` and
-the bound tightens; the run above took sixteen minutes.
+the bound tightens; the run of 25 000 took sixteen minutes.
 
 The test asserts a **ceiling of 1%**, not zero, deliberately. Nothing in the
 engine promises the same reduction order at two batch sizes, so a test demanding
@@ -77,9 +89,19 @@ of a batch of *n*, every logit of the sampled row:
 | 16 | 1.481e-05 | 1.481e-05 | 0/40 |
 | 32 | 1.955e-05 | 1.943e-05 | 0/40 |
 
-Also with the cache off, and also done both ways by the test now. On a CPU the two agree
-to the last bit in both, which says that the bookkeeping is right and nothing about the
-kernels.
+Also with the cache off. Through it, on the 5070 Ti, 200 trials a size with rows
+of up to 128 positions:
+
+| batch | max absolute | max relative | tokens differing |
+|---|---|---|---|
+| 2 | 2.575e-05 | 2.345e-05 | 0/200 |
+| 4 | 2.003e-05 | 1.630e-05 | 0/200 |
+| 8 | 1.335e-05 | 8.166e-06 | 0/200 |
+| 16 | 1.383e-05 | 1.043e-05 | 0/200 |
+| 32 | 1.335e-05 | 8.315e-06 | 0/200 |
+
+On a CPU the two agree to the last bit in both, which says that the bookkeeping is right
+and nothing about the kernels.
 
 **About 2 × 10⁻⁵ relative, and it does not grow with the batch.** That is a
 better statement about invariance than a count of zero, and it explains the zero:

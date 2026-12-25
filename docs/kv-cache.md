@@ -2,7 +2,8 @@
 
 Unless a table says otherwise, the figures here were measured on one desk: an RTX
 3060 Ti, CUDA 13.3, the 10 759 058-parameter model. They predate protocol BRD8, which
-changed how the worker uses its cache, and have not been taken again since.
+changed how the worker uses its cache. The tables that name an RTX 5070 Ti Laptop have
+been taken since, each from a recorded run in `bench/results/`.
 
 ## How it works now
 
@@ -24,8 +25,9 @@ runs one new position per row. It is on by default, and `-cache=false` turns it 
   copy. A worker that has just started refills what it is asked about, and a failover
   is a retry of the same bytes.
 - **A row without a slot is recomputed, on its own**, at its own width, while the
-  rest of the batch goes on using the cache. A batch of one is recomputed too, since
-  [the cache is slower there](#the-cache-is-built-and-what-it-costs-is-the-room-you-gave-it).
+  rest of the batch goes on using the cache.
+- **A row alone in its step** is recomputed up to 64 positions and goes through the cache
+  past them. [Where that number comes from](#nine-hundred-tokens-again-with-the-cache).
 
 [Being handed a slot was once enough to have it believed](postmortems.md#and-the-same-slot-one-owner-later),
 and for as long as it was, one request could be answered out of another's text.
@@ -162,8 +164,8 @@ denominator is a serving number rather than waste.
 
 It was a ceiling and not a win, since there was no per-row cache yet. What changed is
 that the reason to build one was no longer arithmetic about a hypothetical workload. It
-was a workload this server took eleven times longer to serve. **This table has not been
-taken again with the cache on**, and it is the first one that should be.
+was a workload this server took eleven times longer to serve. [With the cache on](#nine-hundred-tokens-again-with-the-cache)
+it is a different table.
 
 One honest wart in that table: `pipe ms` reads −0.09 and −0.18, which is the
 component timers summing a fraction of a percent above the wall clock at a step
@@ -364,7 +366,9 @@ observations:
 the block allocator on `design/paged-attention` is for. Sixteen-position blocks put a 29-position row in 48 and a 453-position
 row in 464.
 
-**At a batch of one the server should not use the cache at all.** 0.9x is not
+**At a batch of one the server should not use the cache at all.** That is what this page
+concluded, from the first column of the table and not from the other two, and
+[it was wrong past 64 positions](#nine-hundred-tokens-again-with-the-cache). At 29, 0.9x is not
 noise, it is the [~2.4 ms floor](#first-what-it-could-win): a step that short is
 already spending 2.13 ms inside kernels too small to fill the card, and a cache
 makes those kernels smaller rather than fewer while adding a gather.
@@ -419,11 +423,74 @@ Same harness, same weights, one worker:
 **What it costs is a few milliseconds before the first token**, 27 to 35 at thirty-two
 clients and 50 to 57 at sixty-four, and at one client it buys next to nothing.
 
+On an RTX 5070 Ti Laptop it is worth less, 1.31x at sixty-four clients and 1.23x at eight.
+This is that card without the cache, to set beside
+[the table with it](batching.md#the-same-table-on-a-second-card):
+
+<!-- braidload:bench/results/rtx5070ti-30-tokens-uncached.json -->
+
+| clients | completed | steps | mean batch | tokens/s | TTFT p50 | TTFT p95 | gap p95 | wall ms | forward ms | copy ms | sample ms | pipe ms | kernels |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 192 | 5760 | 1.00 | 358 (295-366) | 7 ms | 10 ms | 4.7 ms | 2.55 | 2.44 | 0.06 | 0.00 | 0.05 | 177.00 |
+| 8 | 192 | 788 | 7.31 | 1427 (1425-1429) | 13 ms | 18 ms | 5.9 ms | 4.89 | 4.80 | 0.11 | 0.02 | -0.02 | 177.00 |
+| 64 | 192 | 120 | 48.00 | 3306 (3304-3363) | 71 ms | 125 ms | 28.0 ms | 13.97 | 12.14 | 0.88 | 0.17 | 0.64 | 177.00 |
+
+<!-- /braidload -->
+
 An earlier version of this section published a much worse trade -- 1.29x the throughput
 for a TTFT p95 of 194 ms against 24 -- and argued the flag should stay off because
 which half mattered was the operator's call. That was honest and it was also a bug
 wearing the costume of a trade-off. Two more fixes removed nearly all of it and doubled
 the throughput win.
+
+### Nine hundred tokens again, with the cache
+
+The regime [the server fell over in](#ask-for-nine-hundred-tokens-and-the-server-falls-over),
+on an RTX 5070 Ti Laptop. Without the cache it falls over there too:
+
+<!-- braidload:bench/results/rtx5070ti-900-tokens-uncached.json -->
+
+| clients | completed | steps | mean batch | tokens/s | TTFT p50 | TTFT p95 | gap p95 | wall ms | forward ms | copy ms | sample ms | pipe ms | kernels |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 16 | 14400 | 1.00 | 113 | 10 ms | 12 ms | 16.9 ms | 8.40 | 8.53 | 0.17 | 0.00 | -0.31 | 177.00 |
+| 4 | 16 | 3613 | 3.99 | 189 | 13 ms | 76 ms | 43.4 ms | 19.88 | 20.18 | 0.68 | 0.01 | -0.99 | 177.00 |
+| 16 | 16 | 911 | 15.81 | 209 | 34 ms | 76 ms | 164.5 ms | 74.13 | 72.63 | 2.59 | 0.04 | -1.13 | 177.00 |
+
+<!-- /braidload -->
+
+With it:
+
+<!-- braidload:bench/results/rtx5070ti-900-tokens.json -->
+
+| clients | completed | steps | mean batch | tokens/s | TTFT p50 | TTFT p95 | gap p95 | wall ms | forward ms | copy ms | sample ms | pipe ms | kernels |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 16 | 14400 | 1.00 | 312 (311-317) | 7 ms | 11 ms | 5.9 ms | 3.18 | 3.07 | 0.05 | 0.00 | 0.05 | 211.06 |
+| 4 | 16 | 3609 | 3.99 | 1059 (1054-1062) | 15 ms | 21 ms | 5.3 ms | 3.71 | 3.59 | 0.06 | 0.01 | 0.06 | 213.22 |
+| 16 | 16 | 901 | 15.98 | 2230 (2228-2248) | 29 ms | 29 ms | 9.5 ms | 6.76 | 6.73 | 0.08 | 0.04 | -0.06 | 213.18 |
+
+<!-- /braidload -->
+
+**Ten times the throughput at sixteen clients, 5.6 at four and 2.8 at one.** Sixteen
+clients are worth seven times one again, where without the cache they were worth less than
+two, and the p95 of the wait between two tokens goes from 165 ms to ten.
+
+The first run of this had one client at **113 tokens a second**, the same as with no cache.
+The worker recomputed any row that was alone in its step, a rule measured at 29 positions
+and applied at 900. This is one row's step, in milliseconds, by how long the row is:
+
+| positions | 16 | 32 | 48 | 64 | 96 | 128 | 256 | 512 | 1 000 |
+|---|---|---|---|---|---|---|---|---|---|
+| recomputed | 2.60 | 2.94 | 2.77 | 3.14 | 3.73 | 4.94 | 5.68 | 9.15 | 17.74 |
+| through the cache | 2.92 | 2.76 | 2.56 | 2.95 | 2.60 | 3.29 | 2.85 | 2.88 | 3.01 |
+
+Below 64 the two are within what separates one run from the next, so that is where the
+worker changes over. A step through the cache costs the same wherever the row has got to,
+which is what a cache is for.
+
+The same runs found that prompts were being put into the cache with a mask for each row and
+each head, when all of them start at position zero and need the same one. For thirty-two
+prompts a thousand long that is 786 MB, filled in on the host and sent to the card. Sharing
+one took sixteen such prompts arriving together from 690 ms to 438.
 
 ### Four bugs, and the two that a component benchmark could never find
 

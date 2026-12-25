@@ -57,15 +57,16 @@ An RTX 3060 Ti serving a 10 759 058-parameter character model: 6 blocks, 384 wid
 
 - **Batching is worth 16.4x**, up to the 64 sequences a step holds. Past that, clients
   queue, and [throughput does not show it](docs/batching.md#the-part-of-it-anybody-is-waiting-for).
-- **The key/value cache is worth 1.98x** at 64 clients and
-  [next to nothing at one](docs/kv-cache.md#it-is-wired-in-and-it-is-worth-198x).
+- **The key/value cache is worth 1.98x** at 64 clients asking for 30 tokens, and
+  [more the longer they ask for](docs/kv-cache.md#nine-hundred-tokens-again-with-the-cache):
+  at 900, on an RTX 5070 Ti Laptop, 16 clients get 2 230 tokens a second instead of 209.
 - **PyTorch is 1.57x faster** with the same weights on the same card, at the width this
   serves at. On very small steps [braid's engine is 2 to 3x faster](docs/pytorch.md#then-speed).
 - **A worker can be killed under load** and nobody's request fails. With its cache warm,
   the text comes out [the same character for character](docs/kv-cache.md#what-the-cache-is-not-allowed-to-cost).
 - **Sharing a batch does not change the answer**: no token differed in
-  [25 000 draws](docs/isolation.md), with the cache off. That is measured and not
-  guaranteed.
+  [25 000 draws](docs/isolation.md) with the cache off or in 5 000 with it on. That is
+  measured and not guaranteed.
 
 ## What it is not
 
@@ -73,13 +74,13 @@ An RTX 3060 Ti serving a 10 759 058-parameter character model: 6 blocks, 384 wid
   repositories. It is here for the arithmetic it takes to run.
 - **Not more than one GPU.** One worker computes at a time. More of them are
   [redundancy and not capacity](docs/failover.md#what-a-pool-is-not).
-- **Not measured on more than one desk**, and not since the last change of protocol. The
-  tables above predate it. What has been tested since is the CPU build of the worker and
-  the mock, and no push to this repository ever runs a CUDA kernel:
+- **Not measured by anybody else.** The table above is from before the last change of
+  protocol. [The same one has been taken since](docs/batching.md#the-same-table-on-a-second-card),
+  on a second card, and no push to this repository ever runs a CUDA kernel:
   [docs/building.md](docs/building.md#testing-it) says what runs where.
-- **Not good at long generations yet, as far as anybody has measured.** At 900 tokens the
-  server without a cache [did a twelfth of the work](docs/kv-cache.md#ask-for-nine-hundred-tokens-and-the-server-falls-over),
-  and that table has not been repeated with one.
+- **Not kind to everybody else when a long prompt arrives.** A prompt goes through in one
+  step, however long it is, and the whole batch waits for it. Sixteen of a thousand
+  characters arriving together take 0.4 s.
 - **Not something to put on the internet by itself.** There is a bearer token and a rate
   limit, no TLS, and it refuses to listen beyond loopback without the token.
 

@@ -2,7 +2,8 @@
 
 Unless a table says otherwise, the figures here were measured on one desk: an RTX
 3060 Ti, CUDA 13.3, the 10 759 058-parameter model. They predate protocol BRD8, which
-changed how the worker uses its cache, and have not been taken again since.
+changed how the worker uses its cache. The tables that name an RTX 5070 Ti Laptop have
+been taken since, each from a recorded run in `bench/results/`.
 
 ## What batching buys, and where it stops paying
 
@@ -52,6 +53,30 @@ the improvements here.
 
 **One client needs 5 760 forward passes for 5 760 tokens, sixty-four need 95.**
 Sixty times fewer trips through the model for sixteen times the throughput.
+
+### The same table on a second card
+
+An RTX 5070 Ti Laptop, with the protocol and the worker as they are now:
+
+<!-- braidload:bench/results/rtx5070ti-30-tokens.json -->
+
+| clients | completed | steps | mean batch | tokens/s | TTFT p50 | TTFT p95 | gap p95 | wall ms | forward ms | copy ms | sample ms | pipe ms | kernels |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 192 | 5760 | 1.00 | 348 (348-361) | 7 ms | 12 ms | 4.8 ms | 2.61 | 2.50 | 0.06 | 0.00 | 0.05 | 177.00 |
+| 2 | 192 | 3221 | 1.79 | 554 (544-557) | 13 ms | 19 ms | 5.6 ms | 3.18 | 3.06 | 0.05 | 0.00 | 0.06 | 214.95 |
+| 4 | 192 | 1578 | 3.65 | 1054 (1031-1067) | 14 ms | 21 ms | 5.5 ms | 3.40 | 3.28 | 0.05 | 0.01 | 0.06 | 223.27 |
+| 8 | 192 | 783 | 7.36 | 1762 (1684-1783) | 20 ms | 27 ms | 5.4 ms | 3.98 | 3.85 | 0.06 | 0.02 | 0.04 | 223.61 |
+| 16 | 192 | 384 | 15.00 | 2469 (2434-2504) | 33 ms | 43 ms | 7.6 ms | 5.47 | 5.24 | 0.08 | 0.04 | 0.11 | 224.55 |
+| 32 | 192 | 203 | 28.37 | 3937 (2832-3942) | 46 ms | 66 ms | 17.6 ms | 6.36 | 5.72 | 0.10 | 0.09 | 0.45 | 234.06 |
+| 64 | 192 | 103 | 55.92 | 4330 (3617-4346) | 103 ms | 130 ms | 33.4 ms | 11.15 | 9.49 | 0.15 | 0.21 | 1.30 | 236.37 |
+| 128 | 192 | 93 | 61.94 | 4854 (4729-4877) | 391 ms | 547 ms | 38.4 ms | 11.68 | 9.77 | 0.16 | 0.24 | 1.69 | 238.16 |
+
+<!-- /braidload -->
+
+The shape is the same and so are most of the figures. At one client the step is still
+about 2.5 ms of small kernels, which a faster card does not shorten, and the turn is still
+where the batch fills up. What is worse is the tail at 64 and 128, with a scheduler and a
+load generator that share a laptop's processor with the worker.
 
 ### The part of it anybody is waiting for
 

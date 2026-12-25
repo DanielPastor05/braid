@@ -1,0 +1,87 @@
+{
+  "taken": "2026-12-25T13:39:17Z",
+  "commit": "89b1f36",
+  "command": "braidload -addr http://127.0.0.1:8303 -concurrency 1,4,16 -max-tokens 900 -requests 16 -warmup 1",
+  "backend": "one worker",
+  "machine": "windows/amd64, 20 CPUs, go1.27.0",
+  "note": "RTX 5070 Ti Laptop GPU (12 GB, driver 621.47), CUDA 13.3, the 10 759 058-parameter model; server and generator on the same laptop, on mains power, nothing else running; server started with -max-tokens 1000 -cache=false",
+  "open_loop": false,
+  "slo_ms": 100,
+  "rows": [
+    [
+      {
+        "clients": 1,
+        "sent": 16,
+        "completed": 16,
+        "refused": 0,
+        "failed": 0,
+        "steps": 14400,
+        "mean_batch": 1,
+        "tokens_per_s": 112.95073670953214,
+        "goodput_per_s": 112.95073670953214,
+        "ttft_p50_ms": 9.919,
+        "ttft_p95_ms": 12.331,
+        "ttft_p99_ms": 12.331,
+        "token_gap_p95_ms": 16.884,
+        "late_p99_ms": 0,
+        "has_step": true,
+        "wall_ms": 8.395176875,
+        "forward_ms": 8.53178652777778,
+        "copy_ms": 0.17275930555555555,
+        "sample_ms": 0.0033973611111111114,
+        "pipe_ms": -0.3127663194444439,
+        "kernels": 177
+      }
+    ],
+    [
+      {
+        "clients": 4,
+        "sent": 16,
+        "completed": 16,
+        "refused": 0,
+        "failed": 0,
+        "steps": 3613,
+        "mean_batch": 3.985607528369776,
+        "tokens_per_s": 188.8085828731475,
+        "goodput_per_s": 188.8085828731475,
+        "ttft_p50_ms": 12.67,
+        "ttft_p95_ms": 75.993,
+        "ttft_p99_ms": 75.993,
+        "token_gap_p95_ms": 43.356,
+        "late_p99_ms": 0,
+        "has_step": true,
+        "wall_ms": 19.876332964295596,
+        "forward_ms": 20.177846664821473,
+        "copy_ms": 0.6786017160254636,
+        "sample_ms": 0.011303072239136456,
+        "pipe_ms": -0.991418488790476,
+        "kernels": 177
+      }
+    ],
+    [
+      {
+        "clients": 16,
+        "sent": 16,
+        "completed": 16,
+        "refused": 0,
+        "failed": 0,
+        "steps": 911,
+        "mean_batch": 15.806805708013172,
+        "tokens_per_s": 208.50719732528356,
+        "goodput_per_s": 208.50719732528356,
+        "ttft_p50_ms": 33.619,
+        "ttft_p95_ms": 76.031,
+        "ttft_p99_ms": 76.031,
+        "token_gap_p95_ms": 164.549,
+        "late_p99_ms": 0,
+        "has_step": true,
+        "wall_ms": 74.12849725576288,
+        "forward_ms": 72.62682656421516,
+        "copy_ms": 2.590495060373216,
+        "sample_ms": 0.039059275521405014,
+        "pipe_ms": -1.127883644346908,
+        "kernels": 177
+      }
+    ]
+  ]
+}
