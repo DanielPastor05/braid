@@ -8,6 +8,11 @@ import (
 
 func answering(status int, body string) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			// Alive is not the question, and a probe that asks it instead would
+			// find every server here healthy.
+			return
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))

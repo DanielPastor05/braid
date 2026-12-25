@@ -11,13 +11,25 @@
 // is negligible. The benefit is that a worker is a thing that can be killed,
 // which is what serving on more than one of them will need.
 //
-// The protocol is length-free because every frame's size follows from n:
+// The worker speaks first, once, when it could answer a step: the weights are
+// loaded and the cache is allocated. Until then the server has a process and not
+// a worker, and the fields are what the two sides used to take on trust.
 //
-//   request   u32 magic 'B','R','D','7'
+//   hello     u32 magic 'B','R','D','8'
+//             u32 context                  kSeqLen
+//             u32 vocab                    symbols in the alphabet
+//             u32 slots                    cache slots allocated, 0 for none
+//             u32 card                     1 if there is a usable GPU
+//
+// After that it is one request and one response at a time, and the protocol is
+// length-free because every frame's size follows from n:
+//
+//   request   u32 magic 'B','R','D','8'
 //             u32 n                        sequences in this batch
 //             i32 ids[n * kSeqLen]         windows, row-major, right-padded
 //             i32 length[n]                real ids in each row, 1..kSeqLen
 //             i32 slot[n]                  cache slot, or -1 for none
+//             u64 owner[n]                 which sequence holds that slot
 //             f32 temperature[n]
 //             u64 seed[n]
 //
@@ -29,22 +41,37 @@
 // still a retry of the same bytes on another worker, which is the property this
 // whole design rests on.
 //
-// A slot of -1 means do not cache this row. A slot whose cache has not reached
-// length-1 is refilled from the window first, in one forward pass rather than one
-// per position: that covers a sequence arriving with a prompt, a slot being
-// handed to somebody new, and a worker that has never seen this sequence.
+// A slot of -1 means do not cache this row. A slot is current when it belongs to
+// this row's owner *and* has reached length-1; otherwise it is refilled from the
+// window first, in one forward pass rather than one per position. That covers a
+// sequence arriving with a prompt, a slot being handed to somebody new, and a
+// worker that has never seen this sequence.
 //
-//   response  u32 status                   0 ok, 1 error
+// The owner is there because the length alone was the test once. A slot is not
+// emptied when its sequence ends, so a newcomer whose prompt happened to be as
+// long as what the last sequence had written looked current, skipped the refill,
+// and generated from another request's keys and values: fluent, silent, and wrong.
+// The server never gives two sequences the same number, and zero is nobody.
+//
+//   response  u32 status                   0 ok, 1 error, 2 refused
 //     ok      i32 next[n]
-//             u64 build_ns                 filling the (n, 256) tensor
+//             u64 build_ns                 filling the input tensor
 //             u64 forward_ns               the model's own kernels
 //             u64 copy_ns                  pulling the result off the device
 //             u64 sample_ns                softmax and inverse-CDF, per row
 //             u64 kernels                  CUDA kernels the forward launched
 //             u64 to_device                 host->device copies (PCIe crossings)
 //             u64 to_host                   device->host copies
+//             u64 refills                   rows whose cache was not current
 //             f32 logits[n * vocab]        only with BRAID_EMIT_LOGITS=1
-//     error   u32 length, then that many bytes of message
+//     error   u32 length, then that many bytes of message, and the worker exits
+//     refused the same, and the worker is ready for the next frame
+//
+// The two failures are different facts. Refused means the frame arrived whole and
+// asked for something impossible, so the two sides are still in step and any other
+// worker would say the same. Error means this process cannot be trusted with
+// another frame: it could not find where this one ended, or the engine threw
+// halfway through a step.
 //
 // The timings exist so that the server can subtract them from the wall time it
 // measured and be left with the cost of the pipe itself, rather than quoting a
@@ -81,13 +108,14 @@
 // Two numbers in a frame are bounded rather than believed, and the server states
 // both at start: BRAID_MAX_BATCH is the most rows a frame may carry, and
 // BRAID_CACHE_SLOTS the slot indices it may name. Both arrive as u32 and both
-// are used to size or subscript something, so a frame above either is refused
+// are used to size or subscript something, so a frame above either is turned down
 // rather than served. Not because this pipe is reachable by anyone -- it is a
 // child process of the one thing that writes to it -- but because a scheduler
 // bug should arrive as a message with the number in it. Absent means unchecked,
 // which is what a worker run by hand gets.
 
 #include "charmodel.hpp"
+#include "mask_cache.hpp"
 
 #include "engine/autograd.hpp"
 #include "engine/cuda.hpp"
@@ -105,7 +133,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <map>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
@@ -118,9 +146,10 @@
 
 namespace {
 
-constexpr std::uint32_t kMagic = 0x37445242;  // 'BRD7' little-endian
+constexpr std::uint32_t kMagic = 0x38445242;  // 'BRD8' little-endian
 constexpr std::uint32_t kStatusOK = 0;
 constexpr std::uint32_t kStatusError = 1;
+constexpr std::uint32_t kStatusRefused = 2;
 
 // Reads exactly n bytes, or returns false at a clean end of stream.
 bool read_exact(void* dst, std::size_t n) {
@@ -139,8 +168,7 @@ void write_all(const void* src, std::size_t n) {
     std::cout.write(static_cast<const char*>(src), static_cast<std::streamsize>(n));
 }
 
-void write_error(const std::string& message) {
-    const std::uint32_t status = kStatusError;
+void write_failure(std::uint32_t status, const std::string& message) {
     const auto length = static_cast<std::uint32_t>(message.size());
     write_all(&status, sizeof status);
     write_all(&length, sizeof length);
@@ -158,12 +186,74 @@ void write_error(const std::string& message) {
     std::cerr.flush();
 }
 
+// The caller returns after this: the worker is done.
+void write_error(const std::string& message) { write_failure(kStatusError, message); }
+
+// The caller goes on to the next frame after this.
+void write_refusal(const std::string& message) { write_failure(kStatusRefused, message); }
+
+// What is wrong with a frame that arrived whole, or nothing. Checked rather than
+// clamped: a value outside its range means the two sides disagree about the frame,
+// and serving a nearby one would answer the wrong question convincingly.
+std::string complaint(const std::vector<std::int32_t>& windows,
+                      const std::vector<std::int32_t>& lengths,
+                      const std::vector<std::int32_t>& slots, std::size_t vocab, bool cache_enabled,
+                      std::size_t max_slots) {
+    std::vector<std::int32_t> taken;
+    for (std::size_t i = 0; i < lengths.size(); ++i) {
+        if (lengths[i] < 1 || static_cast<std::size_t>(lengths[i]) > braid::kSeqLen) {
+            return "a row claims a length of " + std::to_string(lengths[i]) + ", outside the window";
+        }
+        const std::int32_t* row = windows.data() + i * braid::kSeqLen;
+        for (std::int32_t j = 0; j < lengths[i]; ++j) {
+            if (row[j] < 0 || static_cast<std::size_t>(row[j]) >= vocab) {
+                return "a row holds id " + std::to_string(row[j]) + ", outside an alphabet of " +
+                       std::to_string(vocab);
+            }
+        }
+
+        // Negative is the server saying this row has no slot, which is a decision
+        // rather than an error. Above the number of slots it said it would use is
+        // the error: the index subscripts the pool, and growing to fit whatever
+        // arrives is how a bookkeeping bug becomes an allocation instead of a
+        // message.
+        if (!cache_enabled || slots[i] < 0) continue;
+        if (max_slots > 0 && static_cast<std::size_t>(slots[i]) >= max_slots) {
+            return "a row naming cache slot " + std::to_string(slots[i]) + ", above the " +
+                   std::to_string(max_slots) + " this worker allocated";
+        }
+        if (std::find(taken.begin(), taken.end(), slots[i]) != taken.end()) {
+            return "two rows both hold cache slot " + std::to_string(slots[i]);
+        }
+        taken.push_back(slots[i]);
+    }
+    return {};
+}
+
 std::string read_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
     std::ostringstream buffer;
     buffer << in.rdbuf();
     return buffer.str();
+}
+
+// Whether a row that is alone in its step should go through the cache.
+//
+// A short one should not: its step is already at the floor of 177 small kernels, and a
+// cache makes kernels smaller rather than fewer while adding a gather to pay for. That
+// was measured at twenty-nine positions and applied at every length, so one caller
+// asking for nine hundred tokens had all of them recomputed. Through the cache a step
+// costs the same at any length, 3 ms on an RTX 5070 Ti Laptop, and recomputing costs
+// that up to about 64 positions, 6 ms at 256 and 17 at 1 000. docs/kv-cache.md has the
+// table.
+//
+// Nor should one that fills the context. Its window slides on every step, so nothing
+// cached is where it was and all of it would be rebuilt.
+bool worth_caching_alone(std::int32_t length) {
+    constexpr std::size_t kCrossover = 64;
+    const auto positions = static_cast<std::size_t>(length);
+    return positions > kCrossover && positions < braid::kSeqLen;
 }
 
 // Samples one row of logits at a temperature, seeded only by that row's own
@@ -272,38 +362,18 @@ int main(int argc, char** argv) {
               << ", min_elements " << engine::cuda::min_elementwise_elements() << "\n";
     std::cerr.flush();
 
-    // One mask per width actually used, built on demand and kept. A run of a
-    // sequence walks its length upward one position at a time, so this fills
-    // with the widths that run touches and then stops allocating. Rebuilding a
-    // (S, S) mask every step would be host work and a PCIe upload per step, for
-    // a tensor that never changes.
-    std::map<std::size_t, engine::Tensor> masks;
-    const auto mask_for = [&masks](std::size_t width) -> const engine::Tensor& {
-        auto found = masks.find(width);
-        if (found == masks.end()) {
-            found = masks.emplace(width, engine::nn::causal_mask(width)).first;
-        }
-        return found->second;
-    };
+    braid::MaskCache masks;
 
     engine::autograd::NoGradGuard no_grad;
 
-    // The key/value cache, off unless BRAID_CACHE is set, because whether it is
-    // worth having is a measured question with a mixed answer.
+    // The key/value cache, off unless BRAID_CACHE is set. The server sets it unless
+    // told otherwise, and what the trade is worth is in docs/kv-cache.md.
     //
     // braid_bench_decode sweeps it. With the capacity rounded to a block of the
     // history rather than to the whole context, a step is 2.4x at a batch of
     // sixteen and twenty-nine positions of history, 4.1x at thirty-two, and 9.6x
-    // at four hundred and fifty. At a batch of **one** it is 0.9x -- slower --
-    // because a step that short is already at the ~2.4 ms floor of 177 kernel
-    // launches, and a cache makes kernels smaller rather than fewer while adding
-    // a gather to pay for. So a batch of one recomputes even when the cache is
-    // on.
-    //
-    // Off by default until the server has been measured both ways end to end. A
-    // change that costs the single-client number to buy the loaded one is a
-    // trade, and this repository publishes trades rather than the flattering
-    // half of them.
+    // at four hundred and fifty. For one row at twenty-nine it is 0.9x, which is
+    // what worth_caching_alone is about.
     const bool cache_enabled = std::getenv("BRAID_CACHE") != nullptr;
 
     // Blocks of sixteen positions: internal/kvmem's default, chosen there for
@@ -314,8 +384,11 @@ int main(int argc, char** argv) {
 
     // One pool per block, each (max_slots, heads, kSeqLen, head_dim), allocated
     // on the first frame that names a slot because the server decides how many
-    // there are. `filled` in each says how far every slot has been written.
+    // there are. `filled` in each says how far every slot has been written, and
+    // `owner` which sequence wrote it -- the two together are what makes a slot
+    // current. See the note on owners in the header.
     std::vector<engine::nn::KVCache> pool;
+    std::vector<std::uint64_t> owner;
     std::size_t pool_slots = 0;
     const auto ensure_pool = [&](std::size_t slots) {
         if (pool_slots >= slots) return;
@@ -323,6 +396,7 @@ int main(int argc, char** argv) {
         // server, so nothing in the old pool is addressable any more. It happens
         // once, on the first frame.
         pool = model.make_caches(slots, braid::kSeqLen);
+        owner.assign(slots, 0);
 
         // Put it on the card, once, and this is not optional.
         //
@@ -386,9 +460,25 @@ int main(int argc, char** argv) {
         if (wanted > 0) max_batch = static_cast<std::size_t>(wanted);
     }
 
+    // Hello. Nothing above this line can still fail quietly: the weights are read
+    // and the cache is where it is going to be, so a server that has seen this
+    // frame has a worker, and one that has not is still waiting for one.
+    {
+        const std::uint32_t hello[] = {
+            kMagic,
+            static_cast<std::uint32_t>(braid::kSeqLen),
+            static_cast<std::uint32_t>(vocab.size()),
+            static_cast<std::uint32_t>(max_slots),
+            engine::cuda::available() ? 1u : 0u,
+        };
+        write_all(hello, sizeof hello);
+        std::cout.flush();
+    }
+
     std::vector<std::int32_t> windows;
     std::vector<std::int32_t> lengths;
     std::vector<std::int32_t> slots;
+    std::vector<std::uint64_t> owners;
     std::vector<float> temperatures;
     std::vector<std::uint64_t> seeds;
     std::vector<std::int32_t> next;
@@ -418,31 +508,47 @@ int main(int argc, char** argv) {
         windows.resize(ids_count);
         lengths.resize(n);
         slots.resize(n);
+        owners.resize(n);
         temperatures.resize(n);
         seeds.resize(n);
         if (!read_exact(windows.data(), ids_count * sizeof(std::int32_t)) ||
             !read_exact(lengths.data(), n * sizeof(std::int32_t)) ||
             !read_exact(slots.data(), n * sizeof(std::int32_t)) ||
+            !read_exact(owners.data(), n * sizeof(std::uint64_t)) ||
             !read_exact(temperatures.data(), n * sizeof(float)) ||
             !read_exact(seeds.data(), n * sizeof(std::uint64_t))) {
             std::cerr << "truncated frame\n";
             return 1;
         }
 
-        // Checked rather than clamped: a length outside the window means the
-        // two sides disagree about the frame, and sampling some other row would
-        // answer the wrong question convincingly.
-        for (std::uint32_t i = 0; i < n; ++i) {
-            if (lengths[i] < 1 || static_cast<std::size_t>(lengths[i]) > braid::kSeqLen) {
-                write_error("a row claims a length outside the window");
-                return 1;
-            }
+        const std::string wrong =
+            complaint(windows, lengths, slots, vocab.size(), cache_enabled, max_slots);
+        if (!wrong.empty()) {
+            write_refusal(wrong);
+            continue;
         }
 
-        // The longest row decides the width of the step. Everything past it in
-        // every row is padding whose logits nobody reads, and computing it was
-        // costing the whole batch: at a batch of 32 a step over 256 positions is
-        // 78 ms and one over 32 is 11.
+        // Which rows are decoded through the cache and which are recomputed. Each
+        // kind is one forward pass, so a step is one or two of them.
+        //
+        // A row with no slot goes the long way round on its own. It used to take
+        // the whole batch with it, which under a memory budget smaller than the
+        // batch meant that no row of almost any step was cached.
+        std::vector<std::size_t> cached;
+        std::vector<std::size_t> plain;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            (cache_enabled && slots[i] >= 0 ? cached : plain).push_back(i);
+        }
+        if (cached.size() == 1 && !worth_caching_alone(lengths[cached.front()])) {
+            cached.clear();
+            plain.resize(n);
+            std::iota(plain.begin(), plain.end(), std::size_t{0});
+        }
+
+        // The longest recomputed row decides how wide recomputing is. Everything
+        // past it in every row is padding whose logits nobody reads, and computing
+        // it was costing the whole batch: at a batch of 32 a step over 256
+        // positions is 78 ms and one over 32 is 11.
         //
         // A shorter row is still correct at this width. Its own padding sits
         // between its length and the width, and the causal mask at the position
@@ -451,7 +557,7 @@ int main(int argc, char** argv) {
         // every row has to agree on, and it is the second thing the padding
         // moving to the right bought.
         std::size_t width = 1;
-        for (std::uint32_t i = 0; i < n; ++i) {
+        for (const std::size_t i : plain) {
             width = std::max(width, static_cast<std::size_t>(lengths[i]));
         }
 
@@ -459,12 +565,14 @@ int main(int argc, char** argv) {
             using clock = std::chrono::steady_clock;
             const auto t0 = clock::now();
 
-            engine::Tensor ids({n, width}, 0.0f, false);
-            float* id_values = ids.data();
-            for (std::uint32_t i = 0; i < n; ++i) {
-                const std::int32_t* row = windows.data() + static_cast<std::size_t>(i) * braid::kSeqLen;
-                float* out = id_values + static_cast<std::size_t>(i) * width;
-                for (std::size_t j = 0; j < width; ++j) out[j] = static_cast<float>(row[j]);
+            engine::Tensor ids;
+            if (!plain.empty()) {
+                ids = engine::Tensor({plain.size(), width}, 0.0f, false);
+                for (std::size_t r = 0; r < plain.size(); ++r) {
+                    const std::int32_t* row = windows.data() + plain[r] * braid::kSeqLen;
+                    float* out = ids.data() + r * width;
+                    for (std::size_t j = 0; j < width; ++j) out[j] = static_cast<float>(row[j]);
+                }
             }
             const auto t1 = clock::now();
             const std::size_t kernels_before = engine::cuda::kernels_launched();
@@ -474,57 +582,34 @@ int main(int argc, char** argv) {
             // two a change in kernel count actually was.
             const auto transfers_before = engine::cuda::transfer_stats();
 
-            // Cached only above a batch of one. At a batch of one the step is
-            // already launch-bound and the cache measures 0.9x -- see the note
-            // where cache_enabled is read.
-            bool cached = cache_enabled && n > 1;
-            if (cached) {
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    // Negative is the server saying this row has no slot and
-                    // should be recomputed, which is a decision rather than an
-                    // error. Above the number of slots it said it would use is
-                    // the error: the index subscripts the pool, and growing to
-                    // fit whatever arrives is how a bookkeeping bug becomes an
-                    // allocation instead of a message.
-                    if (slots[i] < 0) {
-                        cached = false;
-                    } else if (max_slots > 0 &&
-                               static_cast<std::size_t>(slots[i]) >= max_slots) {
-                        write_error("a row naming cache slot " + std::to_string(slots[i]) +
-                                    ", above the " + std::to_string(max_slots) +
-                                    " this worker allocated");
-                        return 1;
-                    }
-                }
-            }
+            // The forward pass over the recomputed rows. The model has no way of
+            // knowing that they belong to different callers.
+            engine::Tensor recomputed;  // (plain, width, vocab)
+            if (!plain.empty()) recomputed = model.forward(ids, masks.get(width));
 
-            // Positions per row in `logits`, and which of them a row samples.
-            // The uncached path returns the whole window and samples at
-            // length-1; the cached one returns the single new position.
-            std::size_t pitch = width;
-            bool sample_at_length = true;
-
-            engine::Tensor logits;
-            if (!cached) {
-                // The one forward pass. n rows in, n rows of logits out, and the
-                // model has no way of knowing the rows belong to different
-                // callers.
-                logits = model.forward(ids, mask_for(width));  // (n, W, vocab)
-            } else {
-                std::size_t highest = 0;
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    highest = std::max(highest, static_cast<std::size_t>(slots[i]));
+            // And the one over the cached ones, a single new position each.
+            engine::Tensor decoded;  // (cached, 1, vocab)
+            std::uint64_t refills = 0;
+            if (!cached.empty()) {
+                const std::size_t k = cached.size();
+                std::vector<std::size_t> active(k), at(k), zero(k, 0);
+                std::size_t deepest = 0;
+                for (std::size_t r = 0; r < k; ++r) {
+                    active[r] = static_cast<std::size_t>(slots[cached[r]]);
+                    at[r] = static_cast<std::size_t>(lengths[cached[r]]) - 1;
+                    deepest = std::max(deepest, at[r] + 1);
                 }
-                ensure_pool(highest + 1);
+                ensure_pool(*std::max_element(active.begin(), active.end()) + 1);
 
                 // The width of the step, rounded up to a block. Rounding to the
                 // context instead is what makes a cache slower than no cache.
                 const std::size_t cap =
-                    std::min(braid::kSeqLen, ((width + kBlock - 1) / kBlock) * kBlock);
+                    std::min(braid::kSeqLen, ((deepest + kBlock - 1) / kBlock) * kBlock);
 
-                // Any row whose slot has not reached length-1 is refilled
-                // from the window: a sequence arriving with a prompt, a slot
-                // handed to somebody new, or this worker having never seen it.
+                // Any row whose slot is somebody else's, or has not reached
+                // length-1, is refilled from the window: a sequence arriving
+                // with a prompt, a slot handed to somebody new, or this worker
+                // having never seen it.
                 //
                 // All of them in **one** forward pass, not one each. Rows that
                 // arrive together otherwise serialise their prefills inside the
@@ -541,24 +626,29 @@ int main(int argc, char** argv) {
                 std::vector<std::size_t> refill_slot;
                 std::vector<std::size_t> refill_have;
                 std::size_t longest = 0;
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    const std::size_t slot = static_cast<std::size_t>(slots[i]);
-                    const std::size_t have = static_cast<std::size_t>(lengths[i]) - 1;
-                    if (pool.front().filled[slot] == have) continue;
+                for (std::size_t r = 0; r < k; ++r) {
+                    const std::size_t slot = active[r];
+                    const std::size_t have = at[r];
+                    const std::uint64_t whose = owners[cached[r]];
+                    if (owner[slot] == whose && whose != 0 && pool.front().filled[slot] == have) {
+                        continue;
+                    }
 
+                    ++refills;
                     for (auto& block : pool) block.filled[slot] = 0;
+                    owner[slot] = whose;
                     if (have == 0) continue;
 
-                    refill.push_back(i);
+                    refill.push_back(cached[r]);
                     refill_slot.push_back(slot);
                     refill_have.push_back(have);
                     longest = std::max(longest, have);
                 }
 
                 if (!refill.empty()) {
-                    const std::size_t k = refill.size();
-                    engine::Tensor prompts({k, longest}, 0.0f, false);
-                    for (std::size_t r = 0; r < k; ++r) {
+                    const std::size_t arrivals = refill.size();
+                    engine::Tensor prompts({arrivals, longest}, 0.0f, false);
+                    for (std::size_t r = 0; r < arrivals; ++r) {
                         const std::int32_t* row =
                             windows.data() + refill[r] * braid::kSeqLen;
                         float* out = prompts.data() + r * longest;
@@ -574,8 +664,8 @@ int main(int argc, char** argv) {
                     // server half its throughput.
                     const std::size_t room =
                         std::min(braid::kSeqLen, ((longest + kBlock - 1) / kBlock) * kBlock);
-                    auto fresh = model.make_caches(k, room);
-                    const std::vector<std::size_t> from_zero(k, 0);
+                    auto fresh = model.make_caches(arrivals, room);
+                    const std::vector<std::size_t> from_zero(arrivals, 0);
                     (void)model.forward_cached(prompts, from_zero, fresh);
 
                     for (std::size_t b = 0; b < braid::kBlocks; ++b) {
@@ -585,24 +675,18 @@ int main(int argc, char** argv) {
                                                   refill_slot, from_zero);
                         pool[b].values.scatter_rows(fresh[b].values.slice(2, 0, longest), 2,
                                                     refill_slot, from_zero);
-                        for (std::size_t r = 0; r < k; ++r) {
+                        for (std::size_t r = 0; r < arrivals; ++r) {
                             pool[b].filled[refill_slot[r]] = refill_have[r];
                         }
                     }
                 }
 
-                std::vector<std::size_t> active(n), at(n), zero(n, 0);
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    active[i] = static_cast<std::size_t>(slots[i]);
-                    at[i] = static_cast<std::size_t>(lengths[i]) - 1;
-                }
-
                 // The active slots at the step's width, in one operation.
                 //
                 // Composing gather and slice moves the intersection twice over:
-                // gathering first takes `n` rows at the *full context*,
+                // gathering first takes `k` rows at the *full context*,
                 // narrowing first takes *every slot* at the right width, and
-                // what is wanted is `n * cap`. Serving sixteen rows at width
+                // what is wanted is `k * cap`. Serving sixteen rows at width
                 // forty-eight from sixty-four slots of a thousand positions, the
                 // better composition still moves four times too much and the
                 // natural one twenty-one times too much -- which is why this
@@ -619,16 +703,13 @@ int main(int argc, char** argv) {
                 }
 
                 // One new id per row: the position each is actually asking about.
-                engine::Tensor fresh({n, 1}, 0.0f, false);
-                for (std::uint32_t i = 0; i < n; ++i) {
-                    const std::int32_t* row =
-                        windows.data() + static_cast<std::size_t>(i) * braid::kSeqLen;
-                    fresh.data()[i] = static_cast<float>(row[at[i]]);
+                engine::Tensor fresh({k, 1}, 0.0f, false);
+                for (std::size_t r = 0; r < k; ++r) {
+                    fresh.data()[r] =
+                        static_cast<float>(windows[cached[r] * braid::kSeqLen + at[r]]);
                 }
 
-                logits = model.forward_cached(fresh, at, compact);  // (n, 1, vocab)
-                pitch = 1;
-                sample_at_length = false;
+                decoded = model.forward_cached(fresh, at, compact);
 
                 // And back to the slots they came from. The whole compact cache
                 // rather than each row's one new position: extracting a
@@ -637,9 +718,7 @@ int main(int argc, char** argv) {
                 for (std::size_t b = 0; b < braid::kBlocks; ++b) {
                     pool[b].keys.scatter_rows(compact[b].keys, 2, active, zero);
                     pool[b].values.scatter_rows(compact[b].values, 2, active, zero);
-                    for (std::uint32_t i = 0; i < n; ++i) {
-                        pool[b].filled[active[i]] = at[i] + 1;
-                    }
+                    for (std::size_t r = 0; r < k; ++r) pool[b].filled[active[r]] = at[r] + 1;
                 }
             }
 
@@ -651,29 +730,40 @@ int main(int argc, char** argv) {
             engine::cuda::synchronize();
             const auto t_compute = clock::now();
 
-            // This pulls (n, width, vocab) to the host when the sampling below
-            // reads one row of it per sequence: the last real position of each.
-            // The other width-1 come across for nothing, every step. Measured
-            // rather than assumed, because a device-side slice is an engine
-            // change and "it must be slow" is not a reason to make one.
-            const float* data = logits.data();
+            // This pulls every position of every recomputed row to the host when the
+            // sampling below reads one per sequence, the last real one. The rest
+            // come across for nothing. Measured rather than assumed, because a
+            // device-side slice is an engine change and "it must be slow" is not a
+            // reason to make one. A cached row brings one position, which is all
+            // it computed.
+            const std::size_t vocab_size = vocab.size();
+            std::vector<const float*> row_logits(n);
+            if (!plain.empty()) {
+                // The last *real* position of the row, not of the window.
+                // Everything past it is padding, which the causal mask makes
+                // unreachable from here.
+                const float* data = recomputed.data();
+                for (std::size_t r = 0; r < plain.size(); ++r) {
+                    const std::size_t last = static_cast<std::size_t>(lengths[plain[r]]) - 1;
+                    row_logits[plain[r]] = data + (r * width + last) * vocab_size;
+                }
+            }
+            if (!cached.empty()) {
+                const float* data = decoded.data();
+                for (std::size_t r = 0; r < cached.size(); ++r) {
+                    row_logits[cached[r]] = data + r * vocab_size;
+                }
+            }
             const auto t2 = clock::now();
 
-            const std::size_t vocab_size = vocab.size();
             next.resize(n);
             if (emit_logits) sampled.resize(static_cast<std::size_t>(n) * vocab_size);
             for (std::uint32_t i = 0; i < n; ++i) {
-                // The last *real* position of this row, not the last position
-                // of the window. Everything past it is padding, which the
-                // causal mask makes unreachable from here.
-                const std::size_t last = sample_at_length
-                                             ? static_cast<std::size_t>(lengths[i]) - 1
-                                             : 0;
-                const float* row = data + (static_cast<std::size_t>(i) * pitch + last) * vocab_size;
                 if (emit_logits) {
-                    std::copy_n(row, vocab_size, sampled.begin() + static_cast<std::size_t>(i) * vocab_size);
+                    std::copy_n(row_logits[i], vocab_size,
+                                sampled.begin() + static_cast<std::size_t>(i) * vocab_size);
                 }
-                next[i] = sample_row(row, vocab_size, temperatures[i], seeds[i]);
+                next[i] = sample_row(row_logits[i], vocab_size, temperatures[i], seeds[i]);
             }
             const auto t3 = clock::now();
 
@@ -703,6 +793,7 @@ int main(int argc, char** argv) {
             write_all(&kernels, sizeof kernels);
             write_all(&to_device, sizeof to_device);
             write_all(&to_host, sizeof to_host);
+            write_all(&refills, sizeof refills);
             if (emit_logits) {
                 write_all(sampled.data(), sampled.size() * sizeof(float));
             }

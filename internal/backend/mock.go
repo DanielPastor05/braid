@@ -34,7 +34,7 @@ type Mock struct {
 	sequence atomic.Int64 // sequences advanced, summed over steps
 }
 
-// NewMock returns a mock with the character model's geometry -- a 256-id window
+// NewMock returns a mock with the character model's geometry -- a 1024-id window
 // over a 145-symbol alphabet -- and a cost curve where a step is mostly fixed.
 //
 // The default timings are not measured from anything -- they are round numbers
@@ -60,19 +60,10 @@ func (m *Mock) Close() error   { return nil }
 func (m *Mock) Steps() int64     { return m.steps.Load() }
 func (m *Mock) Sequences() int64 { return m.sequence.Load() }
 
-func (m *Mock) Step(ctx context.Context, windows [][]int32, lengths []int32, slots []int32,
+func (m *Mock) Step(ctx context.Context, windows [][]int32, lengths []int32, slots []Slot,
 	temperatures []float32, seeds []uint64) ([]int32, error) {
-	if len(windows) != len(temperatures) || len(windows) != len(seeds) ||
-		len(windows) != len(lengths) {
-		return nil, errRagged
-	}
-	for i, w := range windows {
-		if len(w) != m.seqLen {
-			return nil, errWindowWidth
-		}
-		if lengths[i] < 1 || int(lengths[i]) > m.seqLen {
-			return nil, errWindowLength
-		}
+	if err := checkBatch(m.seqLen, windows, lengths, slots, temperatures, seeds); err != nil {
+		return nil, err
 	}
 
 	// Honoured rather than ignored, so that a test can cancel a slow step the

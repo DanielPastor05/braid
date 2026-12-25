@@ -102,8 +102,10 @@ EXPOSE 8080
 # Arguments add to this list now, and a later flag wins over an earlier one.
 ENTRYPOINT ["braid", "-addr", "0.0.0.0:8080", "-model", "/models/charlm", "-worker", "/usr/local/bin/braid_worker"]
 
-# healthz is the liveness answer and it is deliberately not a generation: a
-# check that ran the model would report a busy server as a dead one. It is also
-# outside the guard, since this image never runs without a token.
+# This asks /readyz: is there a worker with the model loaded. It is deliberately
+# not a generation, because a check that ran the model would report a busy server
+# as an absent one, and it is outside the guard, since this image never runs
+# without a token. /healthz answers from the first second and says only that the
+# process is up; an orchestrator with separate probes wants both.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
     CMD ["/usr/local/bin/braidload", "-health", "-addr", "http://127.0.0.1:8080"]

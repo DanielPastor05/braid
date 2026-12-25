@@ -1,0 +1,107 @@
+{
+  "taken": "2026-12-25T12:13:38Z",
+  "commit": "7412319-dirty",
+  "command": "braidload -addr http://127.0.0.1:18080 -arrivals 100,133,150,300,600 -for 8s -max-tokens 20 -repeat 3",
+  "backend": "the MOCK backend: these numbers are about the scheduler, not a model",
+  "machine": "windows/amd64, 20 CPUs, go1.27.0",
+  "note": "default mock: 8 ms a step and 0.2 ms a sequence; server and generator on the same desktop, nothing else running",
+  "open_loop": true,
+  "slo_ms": 100,
+  "rows": [
+    [
+      {
+        "offered_per_s": 100,
+        "sent": 839,
+        "completed": 839,
+        "refused": 0,
+        "failed": 0,
+        "steps": 577,
+        "mean_batch": 29.08145580589255,
+        "tokens_per_s": 2035.2291618307736,
+        "goodput_per_s": 2035.2291618307736,
+        "ttft_p50_ms": 30.924,
+        "ttft_p95_ms": 41.23,
+        "ttft_p99_ms": 50.819,
+        "token_gap_p95_ms": 18.542,
+        "late_p99_ms": 1.134,
+        "has_step": false
+      }
+    ],
+    [
+      {
+        "offered_per_s": 133,
+        "sent": 1048,
+        "completed": 1048,
+        "refused": 0,
+        "failed": 0,
+        "steps": 483,
+        "mean_batch": 43.39544513457557,
+        "tokens_per_s": 2523.1799400838663,
+        "goodput_per_s": 2523.1799400838663,
+        "ttft_p50_ms": 41.936,
+        "ttft_p95_ms": 61.102,
+        "ttft_p99_ms": 70.995,
+        "token_gap_p95_ms": 24.486,
+        "late_p99_ms": 1.536,
+        "has_step": false
+      }
+    ],
+    [
+      {
+        "offered_per_s": 150,
+        "sent": 1151,
+        "completed": 1151,
+        "refused": 0,
+        "failed": 0,
+        "steps": 434,
+        "mean_batch": 53.04147465437788,
+        "tokens_per_s": 2754.653638503165,
+        "goodput_per_s": 2347.797757924939,
+        "ttft_p50_ms": 63.303,
+        "ttft_p95_ms": 130.712,
+        "ttft_p99_ms": 158.359,
+        "token_gap_p95_ms": 30.462,
+        "late_p99_ms": 3.392,
+        "has_step": false
+      }
+    ],
+    [
+      {
+        "offered_per_s": 300,
+        "sent": 2366,
+        "completed": 1473,
+        "refused": 893,
+        "failed": 0,
+        "steps": 480,
+        "mean_batch": 61.375,
+        "tokens_per_s": 2918.438124430968,
+        "goodput_per_s": 126.80247112259467,
+        "ttft_p50_ms": 1772.252,
+        "ttft_p95_ms": 1812.466,
+        "ttft_p99_ms": 1828.76,
+        "token_gap_p95_ms": 41.659,
+        "late_p99_ms": 4.386,
+        "has_step": false
+      }
+    ],
+    [
+      {
+        "offered_per_s": 600,
+        "sent": 4875,
+        "completed": 1497,
+        "refused": 3378,
+        "failed": 0,
+        "steps": 484,
+        "mean_batch": 61.85950413223141,
+        "tokens_per_s": 2913.207152088971,
+        "goodput_per_s": 116.76180970296477,
+        "ttft_p50_ms": 2032.707,
+        "ttft_p95_ms": 2252.218,
+        "ttft_p99_ms": 2285.903,
+        "token_gap_p95_ms": 140.5,
+        "late_p99_ms": 8.124,
+        "has_step": false
+      }
+    ]
+  ]
+}

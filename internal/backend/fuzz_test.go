@@ -40,7 +40,7 @@ func okResponse(n int) []byte {
 	for i := range n {
 		out = binary.LittleEndian.AppendUint32(out, uint32(i))
 	}
-	for range 7 {
+	for range 8 {
 		out = binary.LittleEndian.AppendUint64(out, 1)
 	}
 	return out

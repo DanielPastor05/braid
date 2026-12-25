@@ -37,6 +37,7 @@ func (s *Server) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/generate", s.generate)
 	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /readyz", s.readyz)
 	mux.HandleFunc("GET /stats", s.stats)
 	mux.HandleFunc("GET /metrics", s.metrics)
 	return mux
@@ -44,16 +45,17 @@ func (s *Server) Routes() *http.ServeMux {
 
 // Handler is Routes behind a guard, which is what a listener should serve.
 //
-// /healthz stays in front of the guard. A liveness probe is sent by whatever
-// supervises the process, which holds no token, and every container here has a
-// token, because the server refuses to listen on 0.0.0.0 without one. Behind the
-// guard the probe could only ever see 401, and a server that a rate limit has
-// answered 429 is not a dead one. It costs nothing to leave open: the answer is a
-// constant, and it runs no model.
+// The two probes stay in front of the guard. They are sent by whatever supervises
+// the process, which holds no token, and every container here has a token, because
+// the server refuses to listen on 0.0.0.0 without one. Behind the guard a probe
+// could only ever see 401, and a server that a rate limit has answered 429 is not
+// a dead one. It costs nothing to leave them open: neither runs the model, and all
+// either gives away is whether it is up.
 func (s *Server) Handler(g *Guard) http.Handler {
 	routes := s.Routes()
 	root := http.NewServeMux()
 	root.Handle("GET /healthz", routes)
+	root.Handle("GET /readyz", routes)
 	root.Handle("/", g.Wrap(routes))
 	return root
 }
@@ -73,6 +75,16 @@ type generateRequest struct {
 	// request rejected at admission costs the server nothing and a request
 	// abandoned after the GPU has worked on it costs it everything.
 	MaxWaitMS int `json:"max_wait_ms"`
+}
+
+// tokenEvent is one token. Text is empty while a character that takes several
+// tokens is still arriving, and the one that completes it carries all of it, so a
+// client that joins the texts reads exactly what was said. ID is absent only from
+// the event that closes a character the generation ended in the middle of, which
+// is not a token.
+type tokenEvent struct {
+	ID   *int32 `json:"id,omitempty"`
+	Text string `json:"t"`
 }
 
 type doneEvent struct {
@@ -126,8 +138,9 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.Flush() // headers reach the client before the first token
 
+	var said text
 	for tok := range tokens {
-		if err := writeEvent(w, "token", map[string]string{"t": tok.Text}); err != nil {
+		if err := writeEvent(w, "token", tokenEvent{ID: &tok.ID, Text: said.add(tok.Text)}); err != nil {
 			// The client is gone. Draining the channel rather than returning
 			// here would keep the sequence in the batch; instead the request
 			// context is already cancelled by net/http, and the scheduler drops
@@ -136,6 +149,10 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = rc.Flush()
+	}
+
+	if tail := said.rest(); tail != "" {
+		_ = writeEvent(w, "token", tokenEvent{Text: tail})
 	}
 
 	res := <-done
@@ -157,8 +174,28 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request) {
 	_ = rc.Flush()
 }
 
+// healthz says the process is up and answering. Nothing about the model is in it
+// on purpose: what a supervisor does with a no here is restart the server, and that
+// is no remedy for a worker, which the pool is already replacing.
 func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+// supervised is what a backend implements when it can be up and have nothing to
+// run a step on. One that does not is always ready.
+type supervised interface {
+	Ready() bool
+}
+
+// readyz says a request sent now would find a worker, which is what a load
+// balancer wants to know. It is not a generation, because a probe that ran the
+// model would report a busy server as an absent one.
+func (s *Server) readyz(w http.ResponseWriter, _ *http.Request) {
+	if b, ok := s.backend.(supervised); ok && !b.Ready() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "no worker"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
 }
 
 // timed is what a backend implements when it can say where a step's time went.

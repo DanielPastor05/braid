@@ -4,7 +4,7 @@
 // -worker names the process that holds the model, and -workers how many of them
 // to run: more than one is redundancy rather than capacity, because the
 // scheduler advances the batch one step at a time and only one worker computes
-// at a time.
+// at a time. One or several, a worker that dies is replaced.
 //
 // Without -worker it runs against the mock backend, which produces
 // deterministic nonsense at a configurable cost per step. That is enough to
@@ -33,7 +33,11 @@ import (
 	"github.com/DanielPastor05/braid/internal/sched"
 )
 
-func main() {
+func main() { os.Exit(run()) }
+
+// run is main with an exit code, so that whatever supervises the server can tell a
+// server that was asked to stop from one that could not go on.
+func run() int {
 	var (
 		addr = flag.String("addr", ":8080", "address to listen on")
 		// One source for the three the scheduler owns, so a swept default lands
@@ -42,12 +46,9 @@ func main() {
 		maxBatch  = flag.Int("max-batch", defaults.MaxBatch, "most sequences in one forward pass")
 		queue     = flag.Int("queue", defaults.QueueDepth, "how many requests may wait for admission")
 		maxTokens = flag.Int("max-tokens", defaults.MaxTokensLimit, "longest generation a caller may ask for")
-		// On by default, and that is a measurement rather than a preference.
-		// It was off while the cache cost the tail what it bought in
-		// throughput; batching the prefills removed the tail cost, and what is
-		// left is 1.98x the tokens at sixty-four clients for a TTFT p50 of 57 ms
-		// against 50. Nothing is traded away any more, so nothing is left for an
-		// operator to decide.
+		// On by default, and that is a measurement rather than a preference: with
+		// the prefills batched it costs the tail almost nothing. The figures, and
+		// the version of this that was off by default, are in docs/kv-cache.md.
 		cache = flag.Bool("cache", true,
 			"keep a key/value cache in the worker, indexed by slot")
 		// What the cache may occupy on the card, in megabytes.
@@ -67,8 +68,13 @@ func main() {
 		// anything. That was a sentence, and a sentence is not a control. These
 		// two are the control: without a token the server refuses to listen
 		// anywhere but loopback, so exposing it is now a thing you have to mean.
-		authToken = flag.String("auth-token", "",
-			"bearer token required on every request but /healthz; without one the server binds loopback only")
+		//
+		// The token can also come from a file or from BRAID_AUTH_TOKEN, and in a
+		// deployment it should: an argument is in the process list.
+		tokenFlag = flag.String("auth-token", "",
+			"bearer token required on every request but the probes; without one the server binds loopback only")
+		tokenFile = flag.String("auth-token-file", "",
+			"file to read the bearer token from; BRAID_AUTH_TOKEN works too")
 		rate = flag.Float64("rate", 0,
 			"requests per second allowed per client address, 0 for no limit")
 		burst = flag.Int("burst", 16, "how many requests a client may make back to back")
@@ -76,6 +82,8 @@ func main() {
 		worker  = flag.String("worker", "", "path to braid_worker; empty runs the mock backend")
 		model   = flag.String("model", "models/charlm", "checkpoint prefix the worker loads")
 		workers = flag.Int("workers", 1, "how many worker processes to run behind the scheduler")
+		startIn = flag.Duration("start-timeout", 2*time.Minute,
+			"how long a worker may take to load the model before it is given up on")
 		// The engine's own default is 2^22, which keeps a batch of one entirely
 		// on the CPU at this model's size: zero kernels launched. 2^20 was
 		// measured, not guessed -- it is where the gain flattens out, and it
@@ -115,15 +123,21 @@ func main() {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	token, err := authToken(*tokenFlag, *tokenFile, os.Getenv("BRAID_AUTH_TOKEN"))
+	if err != nil {
+		log.Error("no usable bearer token", "error", err)
+		return 1
+	}
+
 	// Refusing to start beats starting and hoping. An unauthenticated inference
 	// server on a reachable interface is a GPU anybody can spend: sixty-four
 	// concurrent requests asking for the maximum token count occupy the batch
 	// for minutes, from one machine, with no way to say no.
-	if *authToken == "" && !loopbackOnly(*addr) {
-		log.Error("refusing to listen on a reachable address without -auth-token",
+	if token == "" && !loopbackOnly(*addr) {
+		log.Error("refusing to listen on a reachable address without a token",
 			"addr", *addr,
-			"fix", "pass -auth-token, or bind 127.0.0.1 to keep it local")
-		os.Exit(1)
+			"fix", "set BRAID_AUTH_TOKEN or -auth-token-file, or pass -addr 127.0.0.1:8080 to keep it local")
+		return 1
 	}
 
 	// No silent fallback. A server that quietly runs the mock when the worker
@@ -152,7 +166,7 @@ func main() {
 			log.Error("the key/value budget does not buy one sequence at the full context",
 				"kv_budget_mb", *kvBudget,
 				"one_sequence_mb", budget.BytesPerSequence()>>20)
-			os.Exit(1)
+			return 1
 		}
 		if affordable < cacheSlots {
 			cacheSlots = affordable
@@ -176,26 +190,20 @@ func main() {
 			CacheSlots: cacheSlots,
 			// And the batch itself, so the worker can refuse a frame claiming
 			// more rows than this server will ever send.
-			MaxBatch: *maxBatch,
+			MaxBatch:     *maxBatch,
+			StartTimeout: *startIn,
 		}
-		// One worker is a Worker rather than a Pool of one. The pool's failover
-		// has nowhere to go with a single process, and a plain worker makes that
-		// visible in the log line instead of implying a redundancy that is not
-		// there.
+		// A pool even of one, because what a pool does is supervise. With a bare
+		// worker the first crash was the last request this server ever served,
+		// while it went on listening.
+		p, err := backend.NewPool(*worker, *model, *workers, opts, log)
+		if err != nil {
+			log.Error("the model would not come up", "error", err, "worker", *worker, "model", *model)
+			return 1
+		}
+		be, kind = p, "one worker"
 		if *workers > 1 {
-			p, err := backend.NewPool(*worker, *model, *workers, opts, log)
-			if err != nil {
-				log.Error("the pool would not start", "error", err, "worker", *worker, "model", *model)
-				os.Exit(1)
-			}
-			be, kind = p, fmt.Sprintf("pool of %d", *workers)
-		} else {
-			w, err := backend.NewWorker(*worker, *model, opts, log)
-			if err != nil {
-				log.Error("the worker would not start", "error", err, "worker", *worker, "model", *model)
-				os.Exit(1)
-			}
-			be, kind = w, "worker"
+			kind = fmt.Sprintf("one worker and %d standing by", *workers-1)
 		}
 	} else {
 		mock := backend.NewMock()
@@ -213,12 +221,13 @@ func main() {
 	})
 	if err != nil {
 		log.Error("the scheduler would not start", "error", err)
-		os.Exit(1)
+		_ = be.Close()
+		return 1
 	}
 
-	guard := api.NewGuard(*authToken, *rate, *burst)
-	if *authToken != "" || *rate > 0 {
-		log.Info("guard", "auth", *authToken != "", "rate", *rate, "burst", *burst)
+	guard := api.NewGuard(token, *rate, *burst)
+	if token != "" || *rate > 0 {
+		log.Info("guard", "auth", token != "", "rate", *rate, "burst", *burst)
 	}
 
 	srv := &http.Server{
@@ -257,7 +266,7 @@ func main() {
 	// exhaustion at one packet per key. A full bucket is indistinguishable from
 	// one that does not exist, so the sweep is free to forget them. A token brings
 	// the failed-attempt buckets with it, whatever -rate says.
-	if *rate > 0 || *authToken != "" {
+	if *rate > 0 || token != "" {
 		go func() {
 			tick := time.NewTicker(time.Minute)
 			defer tick.Stop()
@@ -274,16 +283,27 @@ func main() {
 		}()
 	}
 
-	go func() {
-		log.Info("listening",
-			"addr", *addr, "max_batch", *maxBatch, "queue", *queue, "backend", kind)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("the listener stopped", "error", err)
-			stop()
-		}
-	}()
+	// Bound before it is announced, so that the log line is true and a port that is
+	// taken is a failure to start rather than a line in the middle of a shutdown.
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Error("cannot listen", "addr", *addr, "error", err)
+		_ = scheduler.Close()
+		return 1
+	}
+	log.Info("listening",
+		"addr", listener.Addr().String(), "max_batch", *maxBatch, "queue", *queue, "backend", kind)
 
-	<-ctx.Done()
+	code := 0
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+	case err := <-served:
+		// Serve only returns by itself when it cannot go on.
+		log.Error("the listener stopped", "error", err)
+		code = 1
+	}
 	log.Info("shutting down")
 
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -295,6 +315,32 @@ func main() {
 		log.Error("the scheduler did not close cleanly", "error", err)
 	}
 	log.Info("stopped", "stats", scheduler.Stats())
+	return code
+}
+
+// authToken settles where the bearer token comes from. The command line wins over
+// the environment, because it is the more deliberate of the two. A file that was
+// named and holds nothing is an error and not the absence of a token: somebody
+// asked for the server to be closed, and it must not come up open.
+func authToken(flag, file, env string) (string, error) {
+	switch {
+	case flag != "" && file != "":
+		return "", errors.New("both -auth-token and -auth-token-file are set, and they cannot both be right")
+	case file != "":
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("reading the token: %w", err)
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			return "", fmt.Errorf("the token file %s is empty", file)
+		}
+		return token, nil
+	case flag != "":
+		return flag, nil
+	default:
+		return env, nil
+	}
 }
 
 // loopbackOnly reports whether an address will only accept connections from

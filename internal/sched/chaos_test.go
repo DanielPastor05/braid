@@ -24,11 +24,11 @@ import (
 // The property being tested is that no caller loses anything. Not that the
 // server survives, which is easy, but that the requests the dead worker was
 // halfway through finish normally on another one, with their token streams
-// intact. That is possible only because a worker holds no state between steps:
+// intact. That is possible only because a worker holds nothing that only it has:
 // the scheduler keeps the history and sends the whole window every time, so a
 // retry is the same bytes to a different process.
 //
-// Skipped unless BRAID_WORKER and BRAID_MODEL are set, which CI has neither of.
+// Skipped unless BRAID_WORKER and BRAID_MODEL are set. CI has them for the ones it names.
 func TestAWorkerDyingUnderLoadCostsNobodyTheirRequest(t *testing.T) {
 	exe := os.Getenv("BRAID_WORKER")
 	model := os.Getenv("BRAID_MODEL")
@@ -55,7 +55,10 @@ func TestAWorkerDyingUnderLoadCostsNobodyTheirRequest(t *testing.T) {
 	defer s.Close()
 
 	const clients = 8
-	const tokens = 400
+	// Enough that a GPU is still at it when the kill lands, and few enough that a
+	// CPU gets through them: nothing is cached here, so the cost grows with the
+	// square of this.
+	const tokens = 96
 
 	type outcome struct {
 		text string
@@ -78,9 +81,9 @@ func TestAWorkerDyingUnderLoadCostsNobodyTheirRequest(t *testing.T) {
 		}(i)
 	}
 
-	// Long enough in that every client is generating and the pool has spread
-	// itself over all three workers, short enough that there is plenty of work
-	// left to fail.
+	// Long enough in that every client is generating, short enough that there is
+	// plenty of work left to fail. The first pid is the worker doing it; the other
+	// two are standing by.
 	time.Sleep(250 * time.Millisecond)
 
 	pids := pool.Pids()

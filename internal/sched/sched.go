@@ -1,14 +1,14 @@
 // Package sched merges independent requests into shared batches.
 //
-// The engine behind this server generates one token per forward pass over a
-// fixed 256-id window. Serving one request at a time means one forward pass per
-// token per client, and a GPU that spends most of its time waiting for the next
+// The engine behind this server generates one token per sequence per forward pass.
+// Serving one request at a time means one forward pass per token per client, and a
+// GPU that spends most of its time waiting for the next
 // HTTP request rather than computing. Serving them in a static batch means
 // everybody waits for the slowest member to finish before anybody new can start.
 //
 // This is the third option. There is one loop, it holds a set of sequences, and
-// on every pass it stacks their windows into a single (n, 256) tensor and
-// advances all of them by exactly one token. A request that arrives mid-flight
+// on every pass it hands all their windows to the backend at once and advances
+// every one of them by exactly one token. A request that arrives mid-flight
 // joins at the next step; a request that finishes leaves at the next step; the
 // others do not notice either event. That last clause is the correctness
 // property, and TestBatchingDoesNotChangeOutput holds the implementation to it.
@@ -91,7 +91,7 @@ type Config struct {
 	// arrive".
 	MaxBatch int
 
-	// QueueDepth is how many admitted-but-not-started requests may wait. This
+	// QueueDepth is how many accepted-but-not-started requests may wait. This
 	// is the backpressure valve: past it, callers are told no.
 	QueueDepth int
 
@@ -135,17 +135,21 @@ type sequence struct {
 	submitted time.Time
 	admitted  time.Time
 	first     time.Time
+	last      time.Time // the latest token
 	generated int
 
-	// Which key/value cache slot in the worker this sequence owns, or -1 for
-	// none. Held for the sequence's whole life and returned on the way out, so
-	// that a slot's contents stay the history of one sequence and the worker can
-	// tell "this cache is yours and current" from "refill it".
+	// Which key/value cache slot in the worker this sequence holds, if any, and
+	// the number that says it is this sequence holding it. Held for the
+	// sequence's whole life and returned on the way out.
+	//
+	// The row is reused and the owner never is. A row that comes back is handed
+	// to the next arrival still full of what the last sequence said, and the
+	// owner is how the worker knows not to believe it.
 	//
 	// A slot is not authority over anything: the scheduler still sends the whole
 	// window every step, so a worker without the cache -- a replacement after a
 	// failover -- recomputes and is right.
-	slot int32
+	slot backend.Slot
 }
 
 // window writes the model's fixed-width view of the sequence into dst -- the
@@ -185,6 +189,10 @@ type Scheduler struct {
 	backend backend.Backend
 	seqLen  int
 
+	// incoming is how a request gets to the loop, and it is not the queue: the
+	// loop empties it on every pass into a list of its own, where it can look at
+	// all of them and not only at the first. It has room for a whole queue, so a
+	// Submit that has been counted in never waits to send.
 	incoming chan *sequence
 	stop     chan struct{}
 	stopped  chan struct{}
@@ -192,6 +200,7 @@ type Scheduler struct {
 
 	stats   Stats
 	latency *latencies
+	waits   Latencies
 
 	// Free key/value cache slots in the worker, one per row of MaxBatch. Only
 	// the loop goroutine touches it, which is why it needs no lock -- the same
@@ -199,6 +208,11 @@ type Scheduler struct {
 	// mirrored into an atomic so that /metrics can watch it without racing;
 	// see stats.freeSlots for why watching it matters.
 	freeSlots []int32
+
+	// lastOwner numbers the sequences that have held a slot, so that no two ever
+	// share a number. Zero is nobody's, which is what a worker's untouched rows
+	// belong to. Only the loop goroutine touches it.
+	lastOwner uint64
 
 	// cacheSlots is how many exist, so that a reader of the gauge can tell a
 	// budget deliberately below MaxBatch from a free list that has grown past
@@ -297,23 +311,20 @@ func (s *Scheduler) Submit(ctx context.Context, req Request) (<-chan Token, <-ch
 		out:       make(chan Token, req.MaxTokens),
 		done:      make(chan Result, 1),
 		submitted: time.Now(),
-		// -1, because zero is a slot.
+		// Not the zero value, because zero is a slot.
 		//
-		// Nothing takes a slot until begin(), and begin() calls finish() before
-		// takeSlot() on both of its rejection paths -- a cancelled context and a
-		// missed MaxWait. finish() releases the slot, releaseSlot() ignores a
+		// Nothing takes a slot until begin(), and a request can end before that: a
+		// cancelled context, a missed MaxWait. finish() releases the slot, releaseSlot() ignores a
 		// negative one, and the zero value is not negative: every request that
 		// died in the queue pushed slot 0 onto the free list without ever having
 		// held it. A client that disconnects while queued is enough, and
 		// api.go passes r.Context(), so under load it happened constantly.
 		//
 		// The free list then held duplicates and handed the same row to several
-		// live sequences. The worker decides a slot is current by comparing
-		// filled[slot] against length-1 and has no notion of *whose* it is, so
-		// two rows at the same length both skipped the refill and read each
-		// other's keys. Silently, and only sometimes -- rows at different
-		// lengths merely thrash refilling instead.
-		slot: -1,
+		// live sequences. The worker of the time judged a slot current by its
+		// length alone and had no notion of *whose* it was, so two rows at the
+		// same length both skipped the refill and read each other's keys.
+		slot: backend.NoSlot,
 	}
 
 	// Held across both selects, and that is the whole point of it.
@@ -334,24 +345,24 @@ func (s *Scheduler) Submit(ctx context.Context, req Request) (<-chan Token, <-ch
 	default:
 	}
 
-	// Told no now rather than late later. Only for callers who said what late
-	// means to them: without a MaxWait there is no deadline to miss and the
-	// queue is the right answer.
-	select {
-	case s.incoming <- seq:
-		s.stats.queued.Add(1)
-		return seq.out, seq.done, nil
-	default:
+	// Counted in before it is sent. The place is given back by the loop, when the
+	// request starts or gives up, so the count covers it wherever it is: in the
+	// channel or in the list.
+	if s.stats.waiting.Add(1) > int64(s.cfg.QueueDepth) {
+		s.stats.waiting.Add(-1)
 		s.stats.rejected.Add(1)
 		return nil, nil, ErrQueueFull
 	}
+	s.stats.queued.Add(1)
+	s.incoming <- seq
+	return seq.out, seq.done, nil
 }
 
 // Close stops the loop and fails everything still in flight. It returns once
 // the loop has exited.
 //
 // "Everything" used to mean everything the loop was holding, which left out the
-// requests still in the queue: the loop returns on stop without draining, so
+// requests it had not received yet: the loop returns on stop without draining, so
 // their streams were never closed and no Result ever arrived. A caller ranging
 // over the token channel waited for ever. It did not bite the server -- main
 // shuts the listener down first, so the queue drains while handlers do, and the
@@ -371,6 +382,7 @@ func (s *Scheduler) Close() error {
 	for {
 		select {
 		case seq := <-s.incoming:
+			s.stats.waiting.Add(-1)
 			s.finish(seq, ErrClosed)
 		default:
 			return s.backend.Close()
