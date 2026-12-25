@@ -35,7 +35,7 @@ func TestTheArithmeticInTheReadme(t *testing.T) {
 	sixtyFour := float64(want*64) / (1024 * 1024 * 1024)
 	t.Logf("sixty-four sequences: %.2f GB", sixtyFour)
 	if sixtyFour < 1.0 || sixtyFour > 1.5 {
-		t.Errorf("sixty-four sequences at full context is %.2f GB; the README says about 1.2",
+		t.Errorf("sixty-four sequences at full context is %.2f GB; docs/kv-cache.md says about 1.12",
 			sixtyFour)
 	}
 }
