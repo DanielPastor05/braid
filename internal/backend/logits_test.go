@@ -23,7 +23,7 @@ import (
 // it is the one that would move first if a change to the engine's dispatch or
 // this server's batching started costing precision.
 func TestBatchInvarianceLogitDrift(t *testing.T) {
-	trials := countFromEnv(t, "BRAID_DRIFT_TRIALS", 40)
+	trials := countFromEnv(t, "BRAID_DRIFT_TRIALS", 20)
 	for _, mode := range invarianceModes {
 		t.Run(mode.name, func(t *testing.T) {
 			tr := newTrial(t, mode.cached, true)

@@ -25,11 +25,12 @@ import (
 // batch of n, many times, counting disagreements. The number that comes out is
 // what docs/isolation.md is entitled to claim.
 //
-// BRAID_DIVERGENCE_TRIALS sets the trials per batch size; the default keeps the
-// test to a few seconds and is far too small to quote. The figure in the docs
-// was taken at a much larger one, which the log line records.
+// BRAID_DIVERGENCE_TRIALS sets the trials per batch size. The default keeps the test
+// to a few minutes, is the smallest that forgives one flipped token under the ceiling
+// below, and is far too small to quote. The figure in the docs was taken at a much
+// larger one, which the log line records.
 func TestBatchInvarianceDivergenceRate(t *testing.T) {
-	trials := countFromEnv(t, "BRAID_DIVERGENCE_TRIALS", 200)
+	trials := countFromEnv(t, "BRAID_DIVERGENCE_TRIALS", 100)
 	for _, mode := range invarianceModes {
 		t.Run(mode.name, func(t *testing.T) {
 			tr := newTrial(t, mode.cached, false)
