@@ -29,8 +29,19 @@ import (
 // either way.
 //
 // Skipped unless BRAID_WORKER and BRAID_MODEL point at a built worker and a
-// trained checkpoint, which CI has neither of.
+// trained checkpoint, which most machines have neither of.
 func TestBatchingDoesNotChangeOutputOnTheRealModel(t *testing.T) {
+	// The run in company is made both ways the server can make it, and both are held
+	// to the run alone and recomputed.
+	for name, opts := range map[string]backend.WorkerOptions{
+		"recomputed": {},
+		"cached":     {Cache: true, CacheSlots: 32, MaxBatch: 32},
+	} {
+		t.Run(name, func(t *testing.T) { sharingABatch(t, opts) })
+	}
+}
+
+func sharingABatch(t *testing.T, opts backend.WorkerOptions) {
 	exe := os.Getenv("BRAID_WORKER")
 	model := os.Getenv("BRAID_MODEL")
 	if exe == "" || model == "" {
@@ -67,7 +78,7 @@ func TestBatchingDoesNotChangeOutputOnTheRealModel(t *testing.T) {
 	}
 
 	// In company.
-	shared, err := backend.NewWorker(exe, model, backend.WorkerOptions{}, quiet)
+	shared, err := backend.NewWorker(exe, model, opts, quiet)
 	if err != nil {
 		t.Fatalf("starting the worker: %v", err)
 	}

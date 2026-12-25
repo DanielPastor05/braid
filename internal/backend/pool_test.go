@@ -2,7 +2,6 @@ package backend
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +45,7 @@ func waitForLive(t *testing.T, p *Pool, want int) {
 //
 // The version in internal/sched runs the whole server against the real engine
 // and is skipped everywhere without a GPU, which left this -- the mechanism the
-// README leads with -- verified on one desk. This kills a process the same way,
+// README lists -- verified on one desk. This kills a process the same way,
 // with the operating system rather than a signal, and asserts the thing that
 // actually matters: not that the pool survives, but that every step still
 // returns the answer its window earns.
@@ -58,7 +57,6 @@ func TestPoolFailsOverWhenAWorkerIsKilled(t *testing.T) {
 	}
 	defer pool.Close()
 
-	// Enough steps that the round robin has visited all three.
 	for i := range 6 {
 		if err := step(t, pool, int32(i)); err != nil {
 			t.Fatalf("step %d before the kill: %v", i, err)
@@ -70,16 +68,10 @@ func TestPoolFailsOverWhenAWorkerIsKilled(t *testing.T) {
 	if len(pids) != 3 {
 		t.Fatalf("expected three live workers, got %d", len(pids))
 	}
-	victim, err := os.FindProcess(pids[0])
-	if err != nil {
-		t.Fatalf("finding worker %d: %v", pids[0], err)
-	}
-	if err := victim.Kill(); err != nil {
-		t.Fatalf("killing worker %d: %v", pids[0], err)
-	}
+	kill(t, pids[0]) // the one in use
 
-	// Every one of these has to answer correctly. One of them will be handed to
-	// a process that is no longer there.
+	// Every one of these has to answer correctly, and the first finds the worker
+	// that answered all the others gone.
 	for i := range 12 {
 		if err := step(t, pool, int32(100+i)); err != nil {
 			t.Fatalf("step %d after the kill was not served at all: %v", i, err)
@@ -105,8 +97,8 @@ func TestPoolFailsOverWhenAWorkerIsKilled(t *testing.T) {
 }
 
 // TestPoolWithEveryWorkerDeadReturnsAnError checks the end of the road. Each
-// worker dies on its first step, so there is nobody to fail over to, and the
-// pool has to say so rather than retry forever or block.
+// worker dies on its first step, so there is nobody worth failing over to, and
+// the pool has to say so rather than retry forever or block.
 func TestPoolWithEveryWorkerDeadReturnsAnError(t *testing.T) {
 	exe, prefix := startFake(t, "die:0")
 	pool, err := NewPool(exe, prefix, 3, WorkerOptions{}, quiet())
@@ -127,18 +119,18 @@ func TestPoolWithEveryWorkerDeadReturnsAnError(t *testing.T) {
 			t.Fatal("a pool whose every worker died reported a success")
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("Step never returned: the pool retried past the end of its own slots")
+		t.Fatal("Step never returned: the pool went on trying")
 	}
 
-	if deaths := pool.PoolStats().Deaths; deaths < 3 {
-		t.Errorf("expected all three workers to be recorded dead, got %d", deaths)
+	if deaths := pool.PoolStats().Deaths; deaths < stepAttempts {
+		t.Errorf("expected at least %d workers to be recorded dead, got %d", stepAttempts, deaths)
 	}
 }
 
-// TestPoolOfOneHasNowhereToFailOver is the degenerate case. The pool must not
-// pretend: one worker refusing is the request failing, and the worker's own
-// message has to come with it.
-func TestPoolOfOneHasNowhereToFailOver(t *testing.T) {
+// TestAPoolOfOneGivesUpWithTheWorkersOwnMessage is the degenerate case: the only
+// worker fails, and so does the one started to replace it. What the caller gets
+// has to be the reason the worker gave and not only that there was one.
+func TestAPoolOfOneGivesUpWithTheWorkersOwnMessage(t *testing.T) {
 	exe, prefix := startFake(t, "error:0")
 	pool, err := NewPool(exe, prefix, 1, WorkerOptions{}, quiet())
 	if err != nil {
@@ -150,8 +142,11 @@ func TestPoolOfOneHasNowhereToFailOver(t *testing.T) {
 	if err == nil {
 		t.Fatal("a pool of one reported a success while its only worker refused")
 	}
-	if stats := pool.PoolStats(); stats.Failovers != 1 {
-		t.Errorf("expected the single attempt to count as one failover, got %d", stats.Failovers)
+	if !strings.Contains(err.Error(), "told to refuse") {
+		t.Errorf("the worker's own message did not reach the caller: %v", err)
+	}
+	if stats := pool.PoolStats(); stats.Failovers != stepAttempts {
+		t.Errorf("expected %d attempts to be recorded, got %d", stepAttempts, stats.Failovers)
 	}
 }
 
@@ -265,16 +260,11 @@ func TestAHungWorkerIsKilledRatherThanWaitedFor(t *testing.T) {
 // is the one that actually happens: workers on the same card wedge for the same
 // reason at the same moment, so a driver reset takes all of them, not one.
 //
-// The fake's mode comes from an environment variable the whole pool shares, so
-// hanging one process and not its siblings is not something this harness can
-// arrange portably -- there is no SIGSTOP on Windows. That turns out to be the
-// more useful test anyway: it asserts the server digs itself out of total
-// backend failure rather than staying dead, which is the property a single
-// transparent failover does not demonstrate.
+// It asserts that the server digs itself out of total backend failure rather
+// than staying dead, which is the property a single transparent failover does
+// not demonstrate.
 func TestAPoolRecoversWhenEveryWorkerHangsAtOnce(t *testing.T) {
-	// Every worker hangs on its second step, so the first pass round the ring
-	// succeeds and the second finds all three silent.
-	exe, prefix := startFake(t, "hang:1")
+	exe, prefix := startFake(t, "hang:0")
 	pool, err := NewPool(exe, prefix, 3, WorkerOptions{
 		StepTimeout: 200 * time.Millisecond,
 	}, quiet())
@@ -283,20 +273,17 @@ func TestAPoolRecoversWhenEveryWorkerHangsAtOnce(t *testing.T) {
 	}
 	defer pool.Close()
 
-	for i := range 3 {
-		if err := step(t, pool, int32(i)); err != nil {
-			t.Fatalf("step %d, before anything hangs: %v", i, err)
-		}
-	}
-
-	// This one meets all three hung, waits out three timeouts, and fails. That
-	// is correct: there is nobody left to ask.
+	// This one meets two hung workers, waits out both, and fails.
 	if err := step(t, pool, 42); err == nil {
 		t.Fatal("a step served while every worker was hung")
 	}
-	if stats := pool.PoolStats(); stats.Deaths < 3 {
-		t.Fatalf("expected all three hangs to count as deaths, got %+v", stats)
+	if stats := pool.PoolStats(); stats.Deaths != stepAttempts {
+		t.Fatalf("expected %d hangs to count as deaths, got %+v", stepAttempts, stats)
 	}
+
+	// Whatever was wrong with the card is over, for the workers started from now
+	// on. The third is still wedged from before, and nobody has found out yet.
+	t.Setenv(fakeWorkerEnv, "normal")
 
 	// And then it has to come back on its own, with the right answers. A server
 	// that survives the failure and never serves again has not recovered.

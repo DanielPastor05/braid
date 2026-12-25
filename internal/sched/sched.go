@@ -137,15 +137,18 @@ type sequence struct {
 	first     time.Time
 	generated int
 
-	// Which key/value cache slot in the worker this sequence owns, or -1 for
-	// none. Held for the sequence's whole life and returned on the way out, so
-	// that a slot's contents stay the history of one sequence and the worker can
-	// tell "this cache is yours and current" from "refill it".
+	// Which key/value cache slot in the worker this sequence holds, if any, and
+	// the number that says it is this sequence holding it. Held for the
+	// sequence's whole life and returned on the way out.
+	//
+	// The row is reused and the owner never is. A row that comes back is handed
+	// to the next arrival still full of what the last sequence said, and the
+	// owner is how the worker knows not to believe it.
 	//
 	// A slot is not authority over anything: the scheduler still sends the whole
 	// window every step, so a worker without the cache -- a replacement after a
 	// failover -- recomputes and is right.
-	slot int32
+	slot backend.Slot
 }
 
 // window writes the model's fixed-width view of the sequence into dst -- the
@@ -206,6 +209,11 @@ type Scheduler struct {
 	cacheSlots int
 
 	// submitMu closes the window between Submit's check of stop and its send.
+	// lastOwner numbers the sequences that have held a slot, so that no two ever
+	// share a number. Zero is nobody's, which is what a worker's untouched rows
+	// belong to. Only the loop goroutine touches it.
+	lastOwner uint64
+
 	// Without it a request can be accepted after Close has already drained the
 	// queue, and nothing would ever answer it. Held for reading on the submit
 	// path and for writing by Close, so it is not contended in the steady state
@@ -297,7 +305,7 @@ func (s *Scheduler) Submit(ctx context.Context, req Request) (<-chan Token, <-ch
 		out:       make(chan Token, req.MaxTokens),
 		done:      make(chan Result, 1),
 		submitted: time.Now(),
-		// -1, because zero is a slot.
+		// Not the zero value, because zero is a slot.
 		//
 		// Nothing takes a slot until begin(), and begin() calls finish() before
 		// takeSlot() on both of its rejection paths -- a cancelled context and a
@@ -308,12 +316,10 @@ func (s *Scheduler) Submit(ctx context.Context, req Request) (<-chan Token, <-ch
 		// api.go passes r.Context(), so under load it happened constantly.
 		//
 		// The free list then held duplicates and handed the same row to several
-		// live sequences. The worker decides a slot is current by comparing
-		// filled[slot] against length-1 and has no notion of *whose* it is, so
-		// two rows at the same length both skipped the refill and read each
-		// other's keys. Silently, and only sometimes -- rows at different
-		// lengths merely thrash refilling instead.
-		slot: -1,
+		// live sequences. The worker of the time judged a slot current by its
+		// length alone and had no notion of *whose* it was, so two rows at the
+		// same length both skipped the refill and read each other's keys.
+		slot: backend.NoSlot,
 	}
 
 	// Held across both selects, and that is the whole point of it.

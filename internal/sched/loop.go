@@ -3,6 +3,8 @@ package sched
 import (
 	"context"
 	"time"
+
+	"github.com/DanielPastor05/braid/internal/backend"
 )
 
 // loop is the whole scheduler. It runs in one goroutine, owns every sequence in
@@ -28,7 +30,7 @@ func (s *Scheduler) loop() {
 	flat := make([]int32, s.cfg.MaxBatch*s.seqLen)
 	windows := make([][]int32, 0, s.cfg.MaxBatch)
 	lengths := make([]int32, 0, s.cfg.MaxBatch)
-	slots := make([]int32, 0, s.cfg.MaxBatch)
+	slots := make([]backend.Slot, 0, s.cfg.MaxBatch)
 	temps := make([]float32, 0, s.cfg.MaxBatch)
 	seeds := make([]uint64, 0, s.cfg.MaxBatch)
 
@@ -175,7 +177,7 @@ func (s *Scheduler) begin(seq *sequence) *sequence {
 
 	seq.admitted = now
 	seq.slot = s.takeSlot()
-	if seq.slot < 0 {
+	if seq.slot.Row < 0 {
 		s.stats.uncached.Add(1)
 	} else {
 		s.stats.cached.Add(1)
@@ -217,36 +219,39 @@ func (s *Scheduler) finish(seq *sequence, err error) {
 //
 // A slot is a row of the worker's key/value cache, and there are MaxBatch of
 // them because that is the most sequences that can share a step. A sequence
-// takes one when it is admitted and gives it back when it ends, so a slot's
-// contents belong to one sequence for that sequence's whole life -- which is
-// what lets the worker tell "this cache is current" from "refill it" by
-// comparing what it holds against the row's length.
+// takes one when it is admitted and gives it back when it ends, so one sequence
+// at a time holds any row -- but the row is not emptied in between. What tells
+// the worker "this cache is current" from "refill it" is the owner that goes
+// with the row and the length it has reached, together. The length alone was the
+// test once, and a sequence whose prompt happened to be as long as what the last
+// one had written generated from the last one's keys.
 //
 // Handing them out in reverse order is not a preference, it is what makes the
 // free list a stack: pop from the end, push to the end. Which slot a sequence
 // gets does not matter, only that no two hold the same one at once.
 //
-// -1 means no slot, and the worker recomputes that row. It happens when more
-// sequences are somehow live than there are slots, and it is a slower answer
-// rather than a wrong one.
-func (s *Scheduler) takeSlot() int32 {
+// NoSlot means the worker recomputes that row. It happens when -kv-budget-mb
+// buys fewer slots than the batch has rows, and it is a slower answer rather than
+// a wrong one.
+func (s *Scheduler) takeSlot() backend.Slot {
 	if len(s.freeSlots) == 0 {
-		return -1
+		return backend.NoSlot
 	}
-	slot := s.freeSlots[len(s.freeSlots)-1]
+	row := s.freeSlots[len(s.freeSlots)-1]
 	s.freeSlots = s.freeSlots[:len(s.freeSlots)-1]
 	s.stats.freeSlots.Store(int64(len(s.freeSlots)))
-	return slot
+	s.lastOwner++
+	return backend.Slot{Row: row, Owner: s.lastOwner}
 }
 
 func (s *Scheduler) releaseSlot(seq *sequence) {
-	if seq.slot < 0 {
+	if seq.slot.Row < 0 {
 		return
 	}
-	s.freeSlots = append(s.freeSlots, seq.slot)
+	s.freeSlots = append(s.freeSlots, seq.slot.Row)
 	s.stats.freeSlots.Store(int64(len(s.freeSlots)))
 	// Cleared so that a double release -- which would hand the same slot to two
 	// sequences and quietly give one of them the other's history -- is a bug
 	// that cannot happen rather than one that is unlikely.
-	seq.slot = -1
+	seq.slot = backend.NoSlot
 }

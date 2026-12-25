@@ -11,6 +11,50 @@ package backend
 
 import "context"
 
+// Slot is the row of the worker's key/value cache a sequence holds, and whose
+// history is supposed to be in it.
+//
+// The row alone is not enough. A row is handed to another sequence the moment
+// its last one ends, and the only other thing the worker could compare is how
+// many positions are filled -- which a new sequence can match by accident, just
+// by arriving with a prompt as long as what the old one had reached. It would
+// then go on from somebody else's keys, and answer fluently.
+type Slot struct {
+	// Row is the cache row, or -1 for a sequence that has none and is
+	// recomputed.
+	Row int32
+
+	// Owner identifies the sequence. The caller gives every sequence its own and
+	// never reuses one; zero is nobody, and a row owned by nobody is refilled.
+	Owner uint64
+}
+
+// NoSlot is what a sequence without a cache row carries.
+var NoSlot = Slot{Row: -1}
+
+// checkBatch is what every implementation asks of a batch before doing anything
+// with it. A failure here is the caller's mistake and says nothing about the
+// backend.
+func checkBatch(seqLen int, windows [][]int32, lengths []int32, slots []Slot,
+	temperatures []float32, seeds []uint64) error {
+	n := len(windows)
+	if n == 0 {
+		return errNoSequences
+	}
+	if len(temperatures) != n || len(seeds) != n || len(lengths) != n || (slots != nil && len(slots) != n) {
+		return errRagged
+	}
+	for i, window := range windows {
+		if len(window) != seqLen {
+			return errWindowWidth
+		}
+		if lengths[i] < 1 || int(lengths[i]) > seqLen {
+			return errWindowLength
+		}
+	}
+	return nil
+}
+
 // Backend advances sequences by one token each.
 //
 // Implementations are not required to be safe for concurrent use. The scheduler
@@ -25,6 +69,10 @@ type Backend interface {
 	// sampled -- and which is why the caller has to say where that position is
 	// rather than the backend assuming the last one.
 	//
+	// slots names each row's place in the cache. A nil slice means no row has
+	// one, and so does a Row of -1; either way that row is recomputed from its
+	// window, which is why the windows are always sent whole.
+	//
 	// The context bounds how long the caller will wait. It matters because the
 	// interesting failure is not a backend that dies -- a dead process closes
 	// its pipe and the read fails at once -- but one that is alive and silent:
@@ -35,11 +83,11 @@ type Backend interface {
 	// A batch of n sequences must produce the same n results as n batches of
 	// one -- the sequences share a tensor, not a computation. The scheduler's
 	// tests hold implementations to that.
-	Step(ctx context.Context, windows [][]int32, lengths []int32, slots []int32,
+	Step(ctx context.Context, windows [][]int32, lengths []int32, slots []Slot,
 		temperatures []float32, seeds []uint64) ([]int32, error)
 
 	// SeqLen is the fixed context width the model was built with. The engine's
-	// character model uses 256.
+	// character model uses 1024.
 	SeqLen() int
 
 	// VocabSize is the number of distinct token ids.

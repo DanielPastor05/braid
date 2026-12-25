@@ -30,6 +30,14 @@ import (
 
 const fakeWorkerEnv = "BRAID_FAKE_WORKER"
 
+// wedged is how long a fake that stops answering stays up. Longer than any test
+// waits, and not for ever, so that a run that is itself killed leaves nothing
+// behind.
+const wedged = 90 * time.Second
+
+// fakeVocab is the size of the alphabet startFake writes and the fake announces.
+const fakeVocab = 120
+
 // Modes, as BRAID_FAKE_WORKER values:
 //
 //	normal      answer every step, forever
@@ -44,8 +52,30 @@ const fakeWorkerEnv = "BRAID_FAKE_WORKER"
 //	            alive, holding the pipe open, silent. The failure a dead
 //	            process cannot simulate, because a dead process closes its
 //	            pipe and the read fails immediately.
+//	refuse:N    answer N steps, refuse one while staying up, answer the rest:
+//	            a frame that arrived whole and asked for something impossible
+//	poison:ID   answer everything except a batch holding a row that starts with
+//	            this id, which kills it
+//
+// And the ways of never getting as far as a step:
+//
+//	stillborn   exit before saying hello, as a missing checkpoint does
+//	mute        stay up and never say hello, as a wedged driver does
+//	old         say hello in the previous version of the protocol
+//	narrow      say hello with another model's context
+//	flash       say hello and exit
 func TestMain(m *testing.M) {
-	if mode := os.Getenv(fakeWorkerEnv); mode != "" {
+	// A worker is started with a checkpoint prefix as its only argument, and go
+	// test passes nothing but flags. Told apart by that rather than by the
+	// variable, because a child that finds the variable already gone -- a test
+	// ended and restored it while the pool was still starting a replacement --
+	// would otherwise run this whole suite, and start workers of its own.
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		mode := os.Getenv(fakeWorkerEnv)
+		if mode == "" {
+			fmt.Fprintln(os.Stderr, "fake worker: started after its test had ended")
+			os.Exit(2)
+		}
 		fakeWorkerMain(mode)
 	}
 	os.Exit(m.Run())
@@ -63,7 +93,39 @@ func fakeWorkerMain(mode string) {
 		arg = n
 	}
 
+	magic, context := frameMagic, uint32(workerSeqLen)
+	switch kind {
+	case "stillborn":
+		fmt.Fprintln(os.Stderr, "fake worker: no checkpoint here")
+		os.Exit(1)
+	case "mute":
+		time.Sleep(wedged)
+		os.Exit(1)
+	case "old":
+		magic = 0x37445242 // 'BRD7'
+	case "narrow":
+		context = 256
+	}
 	fmt.Fprintf(os.Stderr, "fake worker ready: mode %s\n", mode)
+
+	slots, _ := strconv.Atoi(os.Getenv("BRAID_CACHE_SLOTS"))
+	hello := binary.LittleEndian.AppendUint32(nil, magic)
+	hello = binary.LittleEndian.AppendUint32(hello, context)
+	hello = binary.LittleEndian.AppendUint32(hello, fakeVocab)
+	hello = binary.LittleEndian.AppendUint32(hello, uint32(slots))
+	hello = binary.LittleEndian.AppendUint32(hello, 0) // no card
+	if _, err := os.Stdout.Write(hello); err != nil {
+		os.Exit(1)
+	}
+	if kind == "flash" {
+		os.Exit(1)
+	}
+
+	// What the real worker keeps per cache row, less the keys and values: whose
+	// it is and how far it has been written. Enough to count the refills a real
+	// one would have had to do.
+	type held struct{ owner, filled uint64 }
+	cache := map[int32]held{}
 
 	for served := 0; ; served++ {
 		var magic, n uint32
@@ -81,11 +143,8 @@ func fakeWorkerMain(mode string) {
 		// The whole request has to come off the pipe before anything is decided,
 		// or a misbehaviour would leave a half-read frame behind and the next
 		// test would see a protocol bug that this file invented.
-		// ids + lengths + slots + temperatures + seeds. The slots are read and
-		// ignored: this worker has no cache, which is exactly the case the
-		// protocol has to keep working -- a replacement after a failover is a
-		// worker that knows nothing and recomputes.
-		body := make([]byte, int(n)*workerSeqLen*4+int(n)*4+int(n)*4+int(n)*4+int(n)*8)
+		// ids + lengths + slots + owners + temperatures + seeds.
+		body := make([]byte, int(n)*(workerSeqLen*4+4+4+8+4+8))
 		if _, err := io.ReadFull(os.Stdin, body); err != nil {
 			os.Exit(1)
 		}
@@ -100,12 +159,18 @@ func fakeWorkerMain(mode string) {
 			case "garbage":
 				_ = binary.Write(os.Stdout, binary.LittleEndian, uint32(99))
 				continue
+			case "refuse":
+				if served == arg {
+					writeFakeReply(statusRefused, "the fake worker was asked for the impossible")
+					continue
+				}
 			case "hang":
 				// Not select{}: with no other goroutine runnable the Go
 				// runtime calls that a deadlock and kills the process, which
 				// produces the EOF this mode exists to avoid. Sleeping is
 				// indistinguishable from a wedged GPU call and stays alive.
-				time.Sleep(365 * 24 * time.Hour)
+				time.Sleep(wedged)
+				os.Exit(1)
 			}
 		}
 		if kind == "slow" {
@@ -113,7 +178,25 @@ func fakeWorkerMain(mode string) {
 		}
 
 		lengths := body[int(n)*workerSeqLen*4:]
-		out := make([]byte, 0, int(n)*4+7*8)
+		rows := lengths[int(n)*4:]
+		owners := rows[int(n)*4:]
+		var refills uint64
+		for i := range int(n) {
+			if kind == "poison" && binary.LittleEndian.Uint32(body[i*workerSeqLen*4:]) == uint32(arg) {
+				os.Exit(1)
+			}
+			row := int32(binary.LittleEndian.Uint32(rows[i*4:]))
+			if row < 0 {
+				continue
+			}
+			owner := binary.LittleEndian.Uint64(owners[i*8:])
+			length := uint64(binary.LittleEndian.Uint32(lengths[i*4:]))
+			if (cache[row] != held{owner, length - 1}) {
+				refills++
+			}
+			cache[row] = held{owner, length}
+		}
+		out := make([]byte, 0, int(n)*4+8*8)
 		out = binary.LittleEndian.AppendUint32(out, statusOK)
 		for i := range int(n) {
 			window := body[i*workerSeqLen*4 : (i+1)*workerSeqLen*4]
@@ -123,6 +206,7 @@ func fakeWorkerMain(mode string) {
 		for _, v := range fakeStepReport {
 			out = binary.LittleEndian.AppendUint64(out, v)
 		}
+		out = binary.LittleEndian.AppendUint64(out, refills)
 		if _, err := os.Stdout.Write(out); err != nil {
 			os.Exit(1)
 		}
@@ -131,11 +215,14 @@ func fakeWorkerMain(mode string) {
 
 // fakeStepReport is what every fake step claims about itself: build, forward,
 // copy, sample, kernels, to_device, to_host. Fixed so a test can assert the
-// numbers arrived rather than assert they are plausible.
+// numbers arrived rather than assert they are plausible. The eighth number, the
+// refills, is counted rather than invented.
 var fakeStepReport = [7]uint64{1000, 2000, 250, 500, 60, 1, 1}
 
-func writeFakeError(message string) {
-	out := binary.LittleEndian.AppendUint32(nil, statusError)
+func writeFakeError(message string) { writeFakeReply(statusError, message) }
+
+func writeFakeReply(status uint32, message string) {
+	out := binary.LittleEndian.AppendUint32(nil, status)
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(message)))
 	out = append(out, message...)
 	_, _ = os.Stdout.Write(out)
@@ -154,7 +241,7 @@ func fakeNextID(windowBytes []byte, length uint32) int32 {
 	h := fnv.New32a()
 	_, _ = h.Write(windowBytes)
 	_, _ = h.Write(binary.LittleEndian.AppendUint32(nil, length))
-	return int32(h.Sum32() % 120)
+	return int32(h.Sum32() % fakeVocab)
 }
 
 // fakeWindowBytes is fakeNextID's input, built from ids the way the frame does.
@@ -177,16 +264,21 @@ func startFake(t *testing.T, mode string) (exe, prefix string) {
 	// As many symbols as the real checkpoint carries, as distinct ascending
 	// bytes. The value only has to be self-consistent: the fake writes this file
 	// and then reads its own ids back.
-	alphabet := make([]byte, 120)
+	writeAlphabet(t, prefix, fakeVocab)
+
+	t.Setenv(fakeWorkerEnv, mode) // restored when the test ends
+	return os.Args[0], prefix
+}
+
+func writeAlphabet(t *testing.T, prefix string, symbols int) {
+	t.Helper()
+	alphabet := make([]byte, symbols)
 	for i := range alphabet {
 		alphabet[i] = byte(i + 8)
 	}
 	if err := os.WriteFile(prefix+".vocab", alphabet, 0o600); err != nil {
 		t.Fatalf("writing the fake vocabulary: %v", err)
 	}
-
-	t.Setenv(fakeWorkerEnv, mode) // restored when the test ends
-	return os.Args[0], prefix
 }
 
 // oneWindow is a window of the width the protocol demands, with a recognisable

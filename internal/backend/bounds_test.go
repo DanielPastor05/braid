@@ -67,7 +67,7 @@ func TestTheWorkerRefusesAFrameAboveItsBounds(t *testing.T) {
 
 		three := [][]int32{oneWindow(1), oneWindow(2), oneWindow(3)}
 		_, err = w.Step(context.Background(), three,
-			[]int32{1, 1, 1}, []int32{-1, -1, -1},
+			[]int32{1, 1, 1}, []Slot{NoSlot, NoSlot, NoSlot},
 			[]float32{1, 1, 1}, []uint64{1, 2, 3})
 		if err == nil {
 			t.Fatal("a frame of three rows was accepted by a worker started for two")
@@ -97,7 +97,7 @@ func TestTheWorkerRefusesAFrameAboveItsBounds(t *testing.T) {
 		// names a slot the pool does not have.
 		two := [][]int32{oneWindow(1), oneWindow(2)}
 		_, err = w.Step(context.Background(), two,
-			[]int32{1, 1}, []int32{0, 7},
+			[]int32{1, 1}, []Slot{{0, 1}, {7, 2}},
 			[]float32{1, 1}, []uint64{1, 2})
 		if err == nil {
 			t.Fatal("slot 7 was accepted by a worker that allocated two slots")
@@ -121,7 +121,7 @@ func TestTheWorkerRefusesAFrameAboveItsBounds(t *testing.T) {
 
 		two := [][]int32{oneWindow(1), oneWindow(2)}
 		ids, err := w.Step(context.Background(), two,
-			[]int32{1, 1}, []int32{0, 3},
+			[]int32{1, 1}, []Slot{{0, 1}, {3, 2}},
 			[]float32{1, 1}, []uint64{1, 2})
 		if err != nil {
 			t.Fatalf("a frame inside the bounds was refused: %v", err)
