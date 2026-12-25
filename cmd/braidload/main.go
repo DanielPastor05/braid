@@ -17,8 +17,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -28,11 +32,40 @@ import (
 	"time"
 )
 
+// sample is one request, timed from when it was due.
 type sample struct {
 	ttft  time.Duration
 	total time.Duration
+	gaps  []time.Duration // between one token and the next
+	late  time.Duration   // how long after it was due the harness sent it
 	toks  int
 	err   error
+}
+
+// errRefused is a 429: the server saying not now, which is an answer.
+var errRefused = errors.New("http 429")
+
+// workload is what every request of a run asks for.
+type workload struct {
+	maxTokens int
+	// spread varies the length of each generation by up to this share of
+	// maxTokens either way. At zero every sequence of a batch ends together, which
+	// is the kindest traffic there is.
+	spread float64
+	temp   float32
+	// maxWaitMS is the deadline the caller is willing to wait before its first
+	// token. Zero sends none, and the server queues instead.
+	maxWaitMS int
+}
+
+// tokens is how long the generation with this seed should be. It depends on
+// nothing else, so two runs ask for the same work.
+func (w workload) tokens(seed uint64) int {
+	if w.spread <= 0 {
+		return w.maxTokens
+	}
+	at := rand.New(rand.NewPCG(seed, 0xD1B54A32D192ED03)).Float64()
+	return max(1, int(math.Round(float64(w.maxTokens)*(1+w.spread*(2*at-1)))))
 }
 
 type stats struct {
@@ -66,7 +99,7 @@ type stats struct {
 		PipeTotal    float64 `json:"-"`
 	} `json:"step"`
 
-	// Pool is present only when the server is running more than one worker.
+	// Pool is present when the server is running workers at all.
 	Pool *struct {
 		Workers int `json:"workers"`
 		Live    int `json:"live"`
@@ -74,12 +107,11 @@ type stats struct {
 }
 
 // backend names what answered, from what the server is able to report about
-// itself: only a real worker can break a step down, and only a pool can lose
-// one. Printed above the table so that a table pasted somewhere else still says
-// what produced it.
+// itself: only a real worker can break a step down. Printed above the table so
+// that a table pasted somewhere else still says what produced it.
 func (s *stats) backend() string {
 	switch {
-	case s.Pool != nil:
+	case s.Pool != nil && s.Pool.Workers > 1:
 		return fmt.Sprintf("pool of %d workers", s.Pool.Workers)
 	case s.Step != nil:
 		return "one worker"
@@ -121,14 +153,37 @@ func main() {
 			"time to first token a request must beat to count towards goodput")
 		repeat = flag.Int("repeat", 1,
 			"how many times to measure each level; above one the table reports a median and a range")
-		authToken = flag.String("auth-token", "", "bearer token, for a server started with -auth-token")
+		authToken = flag.String("auth-token", "", "bearer token; BRAID_AUTH_TOKEN works too")
+		spread    = flag.Float64("spread", 0,
+			"vary each generation's length by up to this share of -max-tokens, from 0 to 1")
+		warmup = flag.Int("warmup", 4, "generations to run and throw away before measuring")
+		// A table that nobody can trace is a claim. With these the run is a file
+		// with its flags in it, and the table in the README is printed from the
+		// file; a test holds the one to the other.
+		jsonPath = flag.String("json", "", "file to record the run in")
+		note     = flag.String("note", "", "what the file cannot find out for itself: the card, what else was running")
+		render   = flag.String("render", "", "print the table of a run recorded with -json, and exit")
 		// For the image's HEALTHCHECK, which has no shell and no curl to do this
 		// with. It used to run this harness with -requests 0, and -requests below
 		// the first concurrency level is an error, so the check could never pass.
-		health = flag.Bool("health", false, "ask /healthz once and exit 0 if the server answered")
+		health = flag.Bool("health", false, "ask /readyz once and exit 0 if the server can take a request")
 	)
 	flag.Parse()
-	maxWaitMS = *waitFlag
+
+	if *render != "" {
+		run, err := readRecord(*render)
+		if err != nil {
+			fatal("reading the run: %v", err)
+		}
+		fmt.Print(run.table())
+		return
+	}
+	if *spread < 0 || *spread > 1 {
+		fatal("-spread is a share, from 0 to 1, and not %g", *spread)
+	}
+	load := workload{
+		maxTokens: *maxTokens, spread: *spread, temp: float32(*temperature), maxWaitMS: *waitFlag,
+	}
 
 	if *health {
 		if err := checkHealth(&http.Client{Timeout: 2 * time.Second}, *addr); err != nil {
@@ -138,20 +193,26 @@ func main() {
 		return
 	}
 
-	client := &http.Client{Timeout: 10 * time.Minute}
-	if *authToken != "" {
-		client.Transport = bearer{token: *authToken, next: http.DefaultTransport}
+	if *authToken == "" {
+		*authToken = os.Getenv("BRAID_AUTH_TOKEN")
 	}
+	client := newClient(*authToken)
 
 	// Asked once, before anything is measured: a table is worth less to whoever
 	// reads it later if it does not say what produced it.
 	first, err := readStats(client, *addr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reading stats from %s: %v\n", *addr, err)
-		os.Exit(1)
+		fatal("reading stats from %s: %v", *addr, err)
 	}
 	fmt.Printf("Answered by %s.\n\n", first.backend())
 
+	for i := range *warmup {
+		if s := generate(client, *addr, load, uint64(i), time.Now()); s.err != nil {
+			fatal("warming up: %v", s.err)
+		}
+	}
+
+	run := newRecord(first.backend(), *note, *sloFlag)
 	var charted []level
 
 	// Open loop, if asked for: arrivals at a fixed rate rather than a fixed
@@ -159,8 +220,9 @@ func main() {
 	// things -- the offered rate is the input and the completions are the output,
 	// which is the reverse of the closed loop.
 	if *arrivals != "" {
-		runOpenLoop(client, *addr, *arrivals, *forEach, *maxTokens,
-			float32(*temperature), *sloFlag)
+		run.Open = true
+		runOpenLoop(client, *addr, *arrivals, *forEach, load, &run)
+		run.save(*jsonPath)
 		return
 	}
 
@@ -168,24 +230,19 @@ func main() {
 	// is pulling the result off the device, sample is the softmax and the draw,
 	// and pipe is what is left of the wall clock once those are taken off --
 	// two writes, two reads and the serialising at each end.
-	fmt.Printf("| clients | completed | steps | mean batch | tokens/s | TTFT p50 | TTFT p95 " +
-		"| wall ms | forward ms | copy ms | sample ms | pipe ms | kernels |\n")
-	fmt.Printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	fmt.Print(run.header())
 
 	for _, field := range strings.Split(*levels, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(field))
 		if err != nil || n < 1 {
-			fmt.Fprintf(os.Stderr, "not a concurrency level: %q\n", field)
-			os.Exit(1)
+			fatal("not a concurrency level: %q", field)
 		}
 		// With fewer requests than clients, the extra clients never get one and
 		// the level silently measures a smaller number than the one it prints.
 		// A row labelled 64 that was really 48 is worse than no row at all.
 		if *perLevel < n {
-			fmt.Fprintf(os.Stderr,
-				"concurrency %d needs at least that many requests to reach it; -requests is %d\n",
+			fatal("concurrency %d needs at least that many requests to reach it; -requests is %d",
 				n, *perLevel)
-			os.Exit(1)
 		}
 
 		// Repetitions, because one reading of a timing has no error bar and this
@@ -196,40 +253,45 @@ func main() {
 		for range *repeat {
 			before, err := readStats(client, *addr)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "reading stats: %v\n", err)
-				os.Exit(1)
+				fatal("reading stats: %v", err)
 			}
 
 			start := time.Now()
-			samples := sweep(client, *addr, n, *perLevel, *maxTokens, float32(*temperature))
+			samples := sweep(client, *addr, n, *perLevel, load)
 			elapsed := time.Since(start)
 
 			after, err := readStats(client, *addr)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "reading stats: %v\n", err)
-				os.Exit(1)
+				fatal("reading stats: %v", err)
 			}
-			reps = append(reps, summarise(samples, before, after, elapsed, *sloFlag))
+			l := summarise(samples, before, after, elapsed, *sloFlag)
+			l.Clients = n
+			reps = append(reps, l)
 		}
-		report(n, reps)
+		run.Rows = append(run.Rows, reps)
+		fmt.Print(run.row(reps))
+		complain(reps)
 
 		// The median repetition, for the charts. Picking the median rather than
 		// averaging keeps every point on a curve from a run that actually
 		// happened, so a knee cannot be an artefact of two runs blended.
 		if *svgDir != "" {
-			chosen := medianRep(reps)
-			chosen.clients = n
-			charted = append(charted, chosen)
+			charted = append(charted, medianRep(reps))
 		}
 	}
 
+	run.save(*jsonPath)
 	if *svgDir != "" {
 		if err := writeCharts(*svgDir, charted, *sloFlag); err != nil {
-			fmt.Fprintf(os.Stderr, "writing charts: %v\n", err)
-			os.Exit(1)
+			fatal("writing charts: %v", err)
 		}
 		fmt.Printf("\ncharts written to %s\n", *svgDir)
 	}
+}
+
+func fatal(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
 }
 
 // medianRep is the repetition whose throughput is the median of the set.
@@ -238,46 +300,64 @@ func medianRep(reps []level) level {
 		return reps[0]
 	}
 	order := append([]level(nil), reps...)
-	sort.Slice(order, func(i, j int) bool { return order[i].rate < order[j].rate })
+	sort.Slice(order, func(i, j int) bool { return order[i].Rate < order[j].Rate })
 	return order[len(order)/2]
 }
 
-// level is one measurement of one concurrency level: the scalars a row is made
-// of, kept per repetition so the table can show a median and a spread rather
-// than whichever run happened to be last.
+// level is one measurement of one concurrency level, or of one arrival rate: the
+// scalars a row is made of, kept per repetition so the table can show a median and
+// a spread rather than whichever run happened to be last.
 type level struct {
-	completed int
-	rejected  int64
-	steps     int64
-	meanBatch float64
-	rate      float64
-	clients   int
-	ttft50    float64
-	ttft95    float64
-	// p99 and goodput exist for the charts rather than the table. A p95 hides
-	// the shape of an overloaded server, and a throughput figure that counts
-	// tokens nobody waited for is not the throughput anybody is buying.
-	ttft99  float64
-	goodput float64
-	// The raw times behind the percentiles, kept only when charts are asked
-	// for: the distribution is the thing a percentile is a summary of.
+	// One of these is the question, depending on the loop. At overload the arrival
+	// rate is the independent variable and the completed count is what depends on
+	// it, which is the opposite of the closed loop's arrangement.
+	Clients int     `json:"clients,omitempty"`
+	Offered float64 `json:"offered_per_s,omitempty"`
+
+	Sent      int `json:"sent"`
+	Completed int `json:"completed"`
+	// Refused is the 429s and Failed is everything else that did not complete. The
+	// first is a server behaving under overload.
+	Refused int `json:"refused"`
+	Failed  int `json:"failed"`
+	// Errors is what the failures said, and how many said it.
+	Errors map[string]int `json:"errors,omitempty"`
+
+	Steps     int64   `json:"steps"`
+	MeanBatch float64 `json:"mean_batch"`
+	Rate      float64 `json:"tokens_per_s"`
+	// p99 and goodput: a p95 hides the shape of an overloaded server, and a
+	// throughput figure that counts tokens nobody waited for is not the throughput
+	// anybody is buying.
+	Goodput float64 `json:"goodput_per_s"`
+	TTFT50  float64 `json:"ttft_p50_ms"`
+	TTFT95  float64 `json:"ttft_p95_ms"`
+	TTFT99  float64 `json:"ttft_p99_ms"`
+	// Gap95 is between one token of a sequence and its next, which is what a
+	// reader sees as the speed of the text.
+	Gap95 float64 `json:"token_gap_p95_ms"`
+	// Late99 is how far behind its own schedule the harness ran. It is in the
+	// latencies above already, since those start when a request was due; it is here
+	// because past a few milliseconds the run is about this machine and not about
+	// the server.
+	Late99 float64 `json:"late_p99_ms"`
+
+	// HasStep is whether the server could break a step down at all.
+	HasStep bool    `json:"has_step"`
+	Wall    float64 `json:"wall_ms,omitempty"`
+	Forward float64 `json:"forward_ms,omitempty"`
+	Copy    float64 `json:"copy_ms,omitempty"`
+	Sample  float64 `json:"sample_ms,omitempty"`
+	Pipe    float64 `json:"pipe_ms,omitempty"`
+	Kernels float64 `json:"kernels,omitempty"`
+
+	// The raw times behind the percentiles, for the charts: the distribution is
+	// the thing a percentile is a summary of.
 	ttfts []time.Duration
-	// offered and refused belong to the open-loop mode. At overload the arrival
-	// rate is the independent variable and the completed count is what depends
-	// on it, which is the opposite of the closed loop's arrangement.
-	offered  float64
-	refused  int
-	wall     float64
-	forward  float64
-	copyBack float64
-	sample   float64
-	pipe     float64
-	kernels  float64
-	hasStep  bool
 }
 
 // sweep keeps n requests in flight until count of them have finished.
-func sweep(client *http.Client, addr string, n, count, maxTokens int, temp float32) []sample {
+func sweep(client *http.Client, addr string, n, count int, load workload) []sample {
 	work := make(chan int, count)
 	for i := range count {
 		work <- i
@@ -293,7 +373,7 @@ func sweep(client *http.Client, addr string, n, count, maxTokens int, temp float
 		go func() {
 			defer wg.Done()
 			for seed := range work {
-				s := generate(client, addr, maxTokens, temp, uint64(seed))
+				s := generate(client, addr, load, uint64(seed), time.Now())
 				mu.Lock()
 				out = append(out, s)
 				mu.Unlock()
@@ -304,38 +384,55 @@ func sweep(client *http.Client, addr string, n, count, maxTokens int, temp float
 	return out
 }
 
-// generate runs one request and times it, reading the stream token by token so
-// that the first-token measurement is the client's, not the server's.
-// maxWaitMS is sent with every request when it is above zero: the deadline the
-// caller is willing to wait before its first token. A server that admits on
-// queue depth alone cannot honour it, which is the point of being able to send
-// it -- the difference between the two admissions is only visible from out here.
-var maxWaitMS int
+// newClient is the client every request goes through. The default transport keeps
+// two idle connections to a host and closes the rest, so above two clients most
+// requests began with a handshake and it was counted as the server's.
+func newClient(token string) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 0 // no limit
+	transport.MaxIdleConnsPerHost = 4096
+	var next http.RoundTripper = transport
+	if token != "" {
+		next = bearer{token: token, next: next}
+	}
+	return &http.Client{Timeout: 10 * time.Minute, Transport: next}
+}
 
-func generate(client *http.Client, addr string, maxTokens int, temp float32, seed uint64) sample {
+// generate runs one request and times it, reading the stream token by token so
+// that the first-token measurement is the client's, not the server's. The clock
+// starts when the request was due, which for a closed loop is now.
+func generate(client *http.Client, addr string, load workload, seed uint64, due time.Time) sample {
+	late := time.Since(due)
 	fields := map[string]any{
 		"prompt":      "the engine ",
-		"max_tokens":  maxTokens,
-		"temperature": temp,
+		"max_tokens":  load.tokens(seed),
+		"temperature": load.temp,
 		"seed":        seed,
 	}
-	if maxWaitMS > 0 {
-		fields["max_wait_ms"] = maxWaitMS
+	if load.maxWaitMS > 0 {
+		fields["max_wait_ms"] = load.maxWaitMS
 	}
 	body, _ := json.Marshal(fields)
 
-	start := time.Now()
 	resp, err := client.Post(addr+"/v1/generate", "application/json", bytes.NewReader(body))
 	if err != nil {
-		return sample{err: err}
+		return sample{late: late, err: err}
 	}
 	defer resp.Body.Close()
+	// To the end whatever the answer was: a connection with something left in it
+	// cannot be used again.
+	defer io.Copy(io.Discard, resp.Body)
 
-	if resp.StatusCode != http.StatusOK {
-		return sample{err: fmt.Errorf("http %d", resp.StatusCode)}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusTooManyRequests:
+		return sample{late: late, err: errRefused}
+	default:
+		return sample{late: late, err: fmt.Errorf("http %d", resp.StatusCode)}
 	}
 
-	var s sample
+	s := sample{late: late}
+	var last time.Time
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -343,7 +440,7 @@ func generate(client *http.Client, addr string, maxTokens int, temp float32, see
 			continue
 		}
 		var payload struct {
-			T     string `json:"t"`
+			ID    *int32 `json:"id"`
 			Error string `json:"error"`
 		}
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload); err != nil {
@@ -353,44 +450,64 @@ func generate(client *http.Client, addr string, maxTokens int, temp float32, see
 			s.err = fmt.Errorf("%s", payload.Error)
 			break
 		}
-		if payload.T == "" {
-			continue // the done event, which carries no token
+		// By its id and not by its text: a token that is part of a character has
+		// none to show yet, and the done event is not one.
+		if payload.ID == nil {
+			continue
 		}
+		now := time.Now()
 		if s.toks == 0 {
-			s.ttft = time.Since(start)
+			s.ttft = now.Sub(due)
+		} else {
+			s.gaps = append(s.gaps, now.Sub(last))
 		}
+		last = now
 		s.toks++
 	}
 	if err := scanner.Err(); err != nil && s.err == nil {
 		s.err = err
 	}
-	s.total = time.Since(start)
+	s.total = time.Since(due)
 	return s
 }
 
 func summarise(samples []sample, before, after stats, elapsed time.Duration, sloMS float64) level {
 	ttfts := make([]time.Duration, 0, len(samples))
-	var out level
+	late := make([]time.Duration, 0, len(samples))
+	var gaps []time.Duration
+	out := level{Sent: len(samples)}
 	var tokens int
 	for _, s := range samples {
-		if s.err != nil || s.toks == 0 {
+		late = append(late, s.late)
+		switch {
+		case errors.Is(s.err, errRefused):
+			out.Refused++
+			continue
+		case s.err != nil || s.toks == 0:
+			out.Failed++
+			if out.Errors == nil {
+				out.Errors = map[string]int{}
+			}
+			out.Errors[reason(s.err)]++
 			continue
 		}
-		out.completed++
+		out.Completed++
 		tokens += s.toks
 		ttfts = append(ttfts, s.ttft)
+		gaps = append(gaps, s.gaps...)
 	}
 
-	out.steps = after.Scheduler.Steps - before.Scheduler.Steps
-	if out.steps > 0 {
-		out.meanBatch = float64(after.Scheduler.Advanced-before.Scheduler.Advanced) /
-			float64(out.steps)
+	out.Steps = after.Scheduler.Steps - before.Scheduler.Steps
+	if out.Steps > 0 {
+		out.MeanBatch = float64(after.Scheduler.Advanced-before.Scheduler.Advanced) /
+			float64(out.Steps)
 	}
-	out.rate = float64(tokens) / elapsed.Seconds()
-	out.rejected = after.Scheduler.Rejected - before.Scheduler.Rejected
-	out.ttft50 = pctMS(ttfts, 50)
-	out.ttft95 = pctMS(ttfts, 95)
-	out.ttft99 = pctMS(ttfts, 99)
+	out.Rate = float64(tokens) / elapsed.Seconds()
+	out.TTFT50 = pctMS(ttfts, 50)
+	out.TTFT95 = pctMS(ttfts, 95)
+	out.TTFT99 = pctMS(ttfts, 99)
+	out.Gap95 = pctMS(gaps, 95)
+	out.Late99 = pctMS(late, 99)
 
 	// Goodput: the tokens that arrived inside the deadline, over the whole
 	// wall clock. A server past its knee keeps producing tokens at a fine rate
@@ -405,79 +522,36 @@ func summarise(samples []sample, before, after stats, elapsed time.Duration, slo
 			inTime += s.toks
 		}
 	}
-	out.goodput = float64(inTime) / elapsed.Seconds()
+	out.Goodput = float64(inTime) / elapsed.Seconds()
 	out.ttfts = ttfts
 
 	wallA, fwdA, copyA, sampA, kernA, stepsA := after.totals()
 	wallB, fwdB, copyB, sampB, kernB, stepsB := before.totals()
 	if n := stepsA - stepsB; n > 0 {
 		d := float64(n)
-		out.hasStep = true
-		out.wall = (wallA - wallB) / d
-		out.forward = (fwdA - fwdB) / d
-		out.copyBack = (copyA - copyB) / d
-		out.sample = (sampA - sampB) / d
-		out.pipe = ((wallA - fwdA - copyA - sampA) - (wallB - fwdB - copyB - sampB)) / d
-		out.kernels = (kernA - kernB) / d
+		out.HasStep = true
+		out.Wall = (wallA - wallB) / d
+		out.Forward = (fwdA - fwdB) / d
+		out.Copy = (copyA - copyB) / d
+		out.Sample = (sampA - sampB) / d
+		out.Pipe = ((wallA - fwdA - copyA - sampA) - (wallB - fwdB - copyB - sampB)) / d
+		out.Kernels = (kernA - kernB) / d
 	}
 	return out
 }
 
-// report prints one row out of however many repetitions there were: the median
-// of each column, and for throughput the range as well, because that is the
-// column this machine is worst at holding still.
-func report(clients int, reps []level) {
-	if len(reps) == 0 {
-		return
+// reason is the bottom of an error, without the addresses that the layers above it
+// add and that make every one of them different.
+func reason(err error) string {
+	if err == nil {
+		return "the stream ended without a token"
 	}
-	med := func(pick func(level) float64) float64 {
-		xs := make([]float64, len(reps))
-		for i, r := range reps {
-			xs[i] = pick(r)
+	for {
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			return err.Error()
 		}
-		sort.Float64s(xs)
-		return xs[len(xs)/2]
-	}
-
-	rateText := fmt.Sprintf("%.0f", med(func(r level) float64 { return r.rate }))
-	if len(reps) > 1 {
-		lo, hi := reps[0].rate, reps[0].rate
-		for _, r := range reps[1:] {
-			lo, hi = min(lo, r.rate), max(hi, r.rate)
-		}
-		rateText = fmt.Sprintf("%.0f (%.0f-%.0f)", med(func(r level) float64 { return r.rate }), lo, hi)
-	}
-
-	// A backend that cannot break a step down leaves those columns empty rather
-	// than filled with a zero somebody would read as a measurement.
-	cell := func(pick func(level) float64) string {
-		if !reps[0].hasStep {
-			return "-"
-		}
-		return fmt.Sprintf("%.2f", med(pick))
-	}
-
-	fmt.Printf("| %d | %d | %.0f | %.2f | %s | %.0f ms | %.0f ms | %s | %s | %s | %s | %s | %s |\n",
-		clients, reps[0].completed,
-		med(func(r level) float64 { return float64(r.steps) }),
-		med(func(r level) float64 { return r.meanBatch }),
-		rateText,
-		med(func(r level) float64 { return r.ttft50 }),
-		med(func(r level) float64 { return r.ttft95 }),
-		cell(func(r level) float64 { return r.wall }),
-		cell(func(r level) float64 { return r.forward }),
-		cell(func(r level) float64 { return r.copyBack }),
-		cell(func(r level) float64 { return r.sample }),
-		cell(func(r level) float64 { return r.pipe }),
-		cell(func(r level) float64 { return r.kernels }))
-
-	var rejected int64
-	for _, r := range reps {
-		rejected += r.rejected
-	}
-	if rejected > 0 {
-		fmt.Fprintf(os.Stderr, "  %d requests rejected at %d clients: the queue filled\n",
-			rejected, clients)
+		err = inner
 	}
 }
 
@@ -510,7 +584,7 @@ func readStats(client *http.Client, addr string) (stats, error) {
 	// used to read as a server with all its counters at zero.
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusUnauthorized {
-			return stats{}, fmt.Errorf("http %d from /stats: pass -auth-token", resp.StatusCode)
+			return stats{}, fmt.Errorf("http %d from /stats: set BRAID_AUTH_TOKEN", resp.StatusCode)
 		}
 		return stats{}, fmt.Errorf("http %d from /stats", resp.StatusCode)
 	}
@@ -520,15 +594,18 @@ func readStats(client *http.Client, addr string) (stats, error) {
 	return s, err
 }
 
-// checkHealth asks the liveness endpoint once.
+// checkHealth asks once whether a request sent now would be served. Docker has one
+// health and not two, and what waits on it -- a compose file's depends_on, a load
+// balancer -- wants this one: the process that answers /healthz is up from the
+// first second, model or no model.
 func checkHealth(client *http.Client, addr string) error {
-	resp, err := client.Get(addr + "/healthz")
+	resp, err := client.Get(addr + "/readyz")
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("http %d from /healthz", resp.StatusCode)
+		return fmt.Errorf("http %d from /readyz", resp.StatusCode)
 	}
 	return nil
 }

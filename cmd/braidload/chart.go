@@ -233,10 +233,10 @@ func writeCharts(dir string, levels []level, sloMS float64) error {
 	good := []point{}
 	raw := []point{}
 	for _, l := range levels {
-		knee.points = append(knee.points, point{x: l.ttft99, y: l.rate})
-		knee.labels = append(knee.labels, fmt.Sprintf("%d", l.clients))
-		good = append(good, point{x: float64(l.clients), y: l.goodput})
-		raw = append(raw, point{x: float64(l.clients), y: l.rate})
+		knee.points = append(knee.points, point{x: l.TTFT99, y: l.Rate})
+		knee.labels = append(knee.labels, fmt.Sprintf("%d", l.Clients))
+		good = append(good, point{x: float64(l.Clients), y: l.Goodput})
+		raw = append(raw, point{x: float64(l.Clients), y: l.Rate})
 	}
 
 	charts := map[string]chart{
@@ -270,7 +270,7 @@ func writeCharts(dir string, levels []level, sloMS float64) error {
 			continue
 		}
 		cdf = append(cdf, series{
-			label:  fmt.Sprintf("%d clients", l.clients),
+			label:  fmt.Sprintf("%d clients", l.Clients),
 			points: toCDF(l.ttfts),
 		})
 	}
@@ -295,7 +295,7 @@ func writeCharts(dir string, levels []level, sloMS float64) error {
 func clientTicks(levels []level) []float64 {
 	out := make([]float64, 0, len(levels))
 	for _, l := range levels {
-		out = append(out, float64(l.clients))
+		out = append(out, float64(l.Clients))
 	}
 	return out
 }
