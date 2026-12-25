@@ -446,11 +446,39 @@ jobs:
           docker build -t braid .
           docker image inspect braid --format 'size: {{.Size}} bytes'
 
-      # Without a GPU the worker cannot serve, but it can still be asked whether
-      # it starts -- which is what proves the runtime layer carries what it needs.
-      # A missing libgomp1 fails here and nowhere else.
+      # First on its own, because a missing library says so here and only says
+      # "the worker died" further down.
       - name: The worker in the image starts
         run: |
           docker run --rm --entrypoint /usr/local/bin/braid_worker braid 2>&1 | head -5 || true
           docker run --rm --entrypoint sh braid -c 'ldd /usr/local/bin/braid_worker | grep -c "not found" | grep -qx 0'
           echo "every shared library the worker needs is present in the runtime image"
+
+      # Run as docs/operating.md says, without the card, so the worker falls back to
+      # the CPU. That says nothing about a kernel and something about everything else:
+      # the entrypoint, the mounted model, the user it runs as, the token, the probe.
+      - name: The image answers
+        env:
+          BRAID_AUTH_TOKEN: only-for-this-job
+        shell: bash
+        run: |
+          mkdir -m 777 models
+          docker run --rm -v "$PWD:/repo:ro" -v "$PWD/models:/models" -w /repo \
+            --entrypoint braid_train braid . /models/charlm 0
+          docker run -d --name braid -v "$PWD/models:/models:ro" -p 8080:8080 \
+            -e BRAID_AUTH_TOKEN braid
+          for _ in $(seq 60); do
+            health=$(docker inspect -f '{{.State.Health.Status}}' braid)
+            [ "$health" = healthy ] && break
+            sleep 2
+          done
+          docker logs braid
+          test "$health" = healthy
+
+          ask() { curl -s -N "$@" http://127.0.0.1:8080/v1/generate -d '{"prompt":"the engine ","max_tokens":8}'; }
+          test "$(ask -o /dev/null -w '%{http_code}')" = 401
+          ask -f -H "Authorization: Bearer $BRAID_AUTH_TOKEN" | tee stream.txt
+          test "$(grep -c '^event: token' stream.txt)" -eq 8
+          grep -q '^event: done' stream.txt
+          # The worker's own line, since the mock would have answered too.
+          docker logs braid 2>&1 | grep 'braid_worker ready.*cuda no'

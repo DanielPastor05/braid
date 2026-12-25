@@ -184,8 +184,8 @@ server that has one.
 CI builds the Go stage on every push. The whole image pulls a five-gigabyte base and
 compiles kernels for four architectures, so the `image` job builds it weekly and on
 demand, on a hosted runner: that has Docker and no card, which is what building an image
-takes. The job then checks that the worker in it finds every library it needs. Nothing in
-CI has served from that image on a card.
+takes. The job then starts it without one, waits for its health check, and has the worker
+write a few tokens on the CPU. Nothing in CI has served from that image on a card.
 
 A `.dockerignore` came out of looking: the context was **136 MB**, of which 116
 was build output and a 42 MB checkpoint — the exact file the header explains the
