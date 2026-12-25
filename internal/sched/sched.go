@@ -1,14 +1,14 @@
 // Package sched merges independent requests into shared batches.
 //
-// The engine behind this server generates one token per forward pass over a
-// fixed 256-id window. Serving one request at a time means one forward pass per
-// token per client, and a GPU that spends most of its time waiting for the next
+// The engine behind this server generates one token per sequence per forward pass.
+// Serving one request at a time means one forward pass per token per client, and a
+// GPU that spends most of its time waiting for the next
 // HTTP request rather than computing. Serving them in a static batch means
 // everybody waits for the slowest member to finish before anybody new can start.
 //
 // This is the third option. There is one loop, it holds a set of sequences, and
-// on every pass it stacks their windows into a single (n, 256) tensor and
-// advances all of them by exactly one token. A request that arrives mid-flight
+// on every pass it hands all their windows to the backend at once and advances
+// every one of them by exactly one token. A request that arrives mid-flight
 // joins at the next step; a request that finishes leaves at the next step; the
 // others do not notice either event. That last clause is the correctness
 // property, and TestBatchingDoesNotChangeOutput holds the implementation to it.
@@ -91,7 +91,7 @@ type Config struct {
 	// arrive".
 	MaxBatch int
 
-	// QueueDepth is how many admitted-but-not-started requests may wait. This
+	// QueueDepth is how many accepted-but-not-started requests may wait. This
 	// is the backpressure valve: past it, callers are told no.
 	QueueDepth int
 
@@ -135,6 +135,7 @@ type sequence struct {
 	submitted time.Time
 	admitted  time.Time
 	first     time.Time
+	last      time.Time // the latest token
 	generated int
 
 	// Which key/value cache slot in the worker this sequence holds, if any, and
@@ -188,6 +189,10 @@ type Scheduler struct {
 	backend backend.Backend
 	seqLen  int
 
+	// incoming is how a request gets to the loop, and it is not the queue: the
+	// loop empties it on every pass into a list of its own, where it can look at
+	// all of them and not only at the first. It has room for a whole queue, so a
+	// Submit that has been counted in never waits to send.
 	incoming chan *sequence
 	stop     chan struct{}
 	stopped  chan struct{}
@@ -195,6 +200,7 @@ type Scheduler struct {
 
 	stats   Stats
 	latency *latencies
+	waits   Latencies
 
 	// Free key/value cache slots in the worker, one per row of MaxBatch. Only
 	// the loop goroutine touches it, which is why it needs no lock -- the same
@@ -203,17 +209,17 @@ type Scheduler struct {
 	// see stats.freeSlots for why watching it matters.
 	freeSlots []int32
 
+	// lastOwner numbers the sequences that have held a slot, so that no two ever
+	// share a number. Zero is nobody's, which is what a worker's untouched rows
+	// belong to. Only the loop goroutine touches it.
+	lastOwner uint64
+
 	// cacheSlots is how many exist, so that a reader of the gauge can tell a
 	// budget deliberately below MaxBatch from a free list that has grown past
 	// the number of rows there are.
 	cacheSlots int
 
 	// submitMu closes the window between Submit's check of stop and its send.
-	// lastOwner numbers the sequences that have held a slot, so that no two ever
-	// share a number. Zero is nobody's, which is what a worker's untouched rows
-	// belong to. Only the loop goroutine touches it.
-	lastOwner uint64
-
 	// Without it a request can be accepted after Close has already drained the
 	// queue, and nothing would ever answer it. Held for reading on the submit
 	// path and for writing by Close, so it is not contended in the steady state
@@ -307,9 +313,8 @@ func (s *Scheduler) Submit(ctx context.Context, req Request) (<-chan Token, <-ch
 		submitted: time.Now(),
 		// Not the zero value, because zero is a slot.
 		//
-		// Nothing takes a slot until begin(), and begin() calls finish() before
-		// takeSlot() on both of its rejection paths -- a cancelled context and a
-		// missed MaxWait. finish() releases the slot, releaseSlot() ignores a
+		// Nothing takes a slot until begin(), and a request can end before that: a
+		// cancelled context, a missed MaxWait. finish() releases the slot, releaseSlot() ignores a
 		// negative one, and the zero value is not negative: every request that
 		// died in the queue pushed slot 0 onto the free list without ever having
 		// held it. A client that disconnects while queued is enough, and
@@ -340,24 +345,24 @@ func (s *Scheduler) Submit(ctx context.Context, req Request) (<-chan Token, <-ch
 	default:
 	}
 
-	// Told no now rather than late later. Only for callers who said what late
-	// means to them: without a MaxWait there is no deadline to miss and the
-	// queue is the right answer.
-	select {
-	case s.incoming <- seq:
-		s.stats.queued.Add(1)
-		return seq.out, seq.done, nil
-	default:
+	// Counted in before it is sent. The place is given back by the loop, when the
+	// request starts or gives up, so the count covers it wherever it is: in the
+	// channel or in the list.
+	if s.stats.waiting.Add(1) > int64(s.cfg.QueueDepth) {
+		s.stats.waiting.Add(-1)
 		s.stats.rejected.Add(1)
 		return nil, nil, ErrQueueFull
 	}
+	s.stats.queued.Add(1)
+	s.incoming <- seq
+	return seq.out, seq.done, nil
 }
 
 // Close stops the loop and fails everything still in flight. It returns once
 // the loop has exited.
 //
 // "Everything" used to mean everything the loop was holding, which left out the
-// requests still in the queue: the loop returns on stop without draining, so
+// requests it had not received yet: the loop returns on stop without draining, so
 // their streams were never closed and no Result ever arrived. A caller ranging
 // over the token channel waited for ever. It did not bite the server -- main
 // shuts the listener down first, so the queue drains while handlers do, and the
@@ -377,6 +382,7 @@ func (s *Scheduler) Close() error {
 	for {
 		select {
 		case seq := <-s.incoming:
+			s.stats.waiting.Add(-1)
 			s.finish(seq, ErrClosed)
 		default:
 			return s.backend.Close()

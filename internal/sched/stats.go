@@ -20,6 +20,14 @@ type Stats struct {
 	failed     atomic.Int64
 	stepErrors atomic.Int64
 
+	// waiting is how many requests have been accepted and not started. It is the
+	// gauge to scale on, and it is also what QueueDepth is enforced against: the
+	// queue itself belongs to the loop, and Submit cannot ask it how long it is.
+	waiting atomic.Int64
+
+	// running is how many sequences are in the batch.
+	running atomic.Int64
+
 	// alignedSteps counts the steps whose sequences were all the same length,
 	// and widthSum the width each step actually ran at.
 	//
@@ -82,6 +90,11 @@ type Snapshot struct {
 	Failed     int64 `json:"failed"`
 	StepErrors int64 `json:"step_errors"`
 
+	// Waiting is how many requests are in the queue right now, and Running how many
+	// are in the batch.
+	Waiting int64 `json:"waiting"`
+	Running int64 `json:"running"`
+
 	// AlignedShare is the fraction of steps whose sequences were all the same
 	// length. See the note on alignedSteps: it is what a position-keyed cache
 	// could serve, and under continuous batching it is not 1.
@@ -137,6 +150,8 @@ func (s *Scheduler) Stats() Snapshot {
 		Completed:  s.stats.completed.Load(),
 		Failed:     s.stats.failed.Load(),
 		StepErrors: s.stats.stepErrors.Load(),
+		Waiting:    s.stats.waiting.Load(),
+		Running:    s.stats.running.Load(),
 		FreeSlots:  s.stats.freeSlots.Load(),
 		CacheSlots: int64(s.cacheSlots),
 	}
