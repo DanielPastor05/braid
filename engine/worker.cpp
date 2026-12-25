@@ -238,6 +238,24 @@ std::string read_file(const std::string& path) {
     return buffer.str();
 }
 
+// Whether a row that is alone in its step should go through the cache.
+//
+// A short one should not: its step is already at the floor of 177 small kernels, and a
+// cache makes kernels smaller rather than fewer while adding a gather to pay for. That
+// was measured at twenty-nine positions and applied at every length, so one caller
+// asking for nine hundred tokens had all of them recomputed. Through the cache a step
+// costs the same at any length, 3 ms on an RTX 5070 Ti Laptop, and recomputing goes
+// from under that at 32 positions to 6 ms at 256 and 17 at 1 000. They cross between
+// 48 and 64.
+//
+// Nor should one that fills the context. Its window slides on every step, so nothing
+// cached is where it was and all of it would be rebuilt.
+bool worth_caching_alone(std::int32_t length) {
+    constexpr std::size_t kCrossover = 64;
+    const auto positions = static_cast<std::size_t>(length);
+    return positions > kCrossover && positions < braid::kSeqLen;
+}
+
 // Samples one row of logits at a temperature, seeded only by that row's own
 // seed. Nothing here may depend on n or on any other row: two sequences that
 // share a batch must sample exactly as they would have alone, or the whole
@@ -354,10 +372,8 @@ int main(int argc, char** argv) {
     // braid_bench_decode sweeps it. With the capacity rounded to a block of the
     // history rather than to the whole context, a step is 2.4x at a batch of
     // sixteen and twenty-nine positions of history, 4.1x at thirty-two, and 9.6x
-    // at four hundred and fifty. For **one** row it is 0.9x -- slower -- because a
-    // step that short is already at the ~2.4 ms floor of 177 small kernels, and
-    // a cache makes kernels smaller rather than fewer while adding a gather to pay
-    // for. So a lone row is recomputed even when the cache is on.
+    // at four hundred and fifty. For one row at twenty-nine it is 0.9x, which is
+    // what worth_caching_alone is about.
     const bool cache_enabled = std::getenv("BRAID_CACHE") != nullptr;
 
     // Blocks of sixteen positions: internal/kvmem's default, chosen there for
@@ -523,8 +539,7 @@ int main(int argc, char** argv) {
         for (std::uint32_t i = 0; i < n; ++i) {
             (cache_enabled && slots[i] >= 0 ? cached : plain).push_back(i);
         }
-        if (cached.size() < 2) {
-            // See the note where cache_enabled is read.
+        if (cached.size() == 1 && !worth_caching_alone(lengths[cached.front()])) {
             cached.clear();
             plain.resize(n);
             std::iota(plain.begin(), plain.end(), std::size_t{0});

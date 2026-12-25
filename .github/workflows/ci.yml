@@ -161,6 +161,7 @@ jobs:
           TestTheCacheAgreesWithRecomputing
           TestTheCacheAgreesAtTheEndOfTheContext
           TestARowWithoutASlotDoesNotCostTheOthersTheirs
+          TestALongSequenceAloneUsesTheCache
           TestTheWorkerOutlivesARefusal
           TestTheWorkerRefusesAFrameAboveItsBounds
           TestARecycledSlotOnTheRealModel

@@ -159,6 +159,34 @@ func TestARowWithoutASlotDoesNotCostTheOthersTheirs(t *testing.T) {
 	}
 }
 
+// TestALongSequenceAloneUsesTheCache: with nobody to share a step with, a short row
+// is quicker to recompute than to look up, and a long one is not. The rule used to be
+// that a row alone was always recomputed, and one caller asking for nine hundred
+// tokens got them at a third of the speed that each of four callers did.
+func TestALongSequenceAloneUsesTheCache(t *testing.T) {
+	w := realWorker(t, WorkerOptions{Cache: true, CacheSlots: 2, MaxBatch: 2, EmitLogits: true})
+
+	step := func(what string, ids []int32, owner uint64, wantRefills int64) {
+		t.Helper()
+		got, refills := logitsOf(t, w, row{ids, Slot{0, owner}})
+		if refills != wantRefills {
+			t.Errorf("%s: %d rows were put in the cache, want %d", what, refills, wantRefills)
+		}
+		plain, _ := logitsOf(t, w, row{ids, NoSlot})
+		sameLogits(t, what, got[0], plain[0])
+	}
+
+	short := ramp(1, 10)
+	step("a short row", short, 1, 0)
+
+	long := ramp(3, 200)
+	step("a long one arriving", long, 2, 1)
+	step("and one step on", append(long, 4), 2, 0)
+
+	// The window slides from here, and a cache would have to be rebuilt every step.
+	step("one that fills the context", ramp(5, SeqLen), 3, 0)
+}
+
 // TestTheWorkerOutlivesARefusal: a frame that arrived whole leaves the two sides
 // in step, so there is no reason for the process to go -- and every reason not
 // to, since the next worker would be asked the same thing and would go too.
