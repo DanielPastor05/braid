@@ -1,9 +1,12 @@
-// The mask cache: right masks, and no more of them than it was told to keep.
+// The masks: right ones, no more of them than the cache was told to keep, and no
+// bigger than the rows need.
 // Needs no checkpoint and no card.
 
+#include "charmodel.hpp"
 #include "mask_cache.hpp"
 
 #include <cstdio>
+#include <vector>
 
 namespace {
 
@@ -24,6 +27,19 @@ bool is_causal(const engine::Tensor& m, std::size_t width) {
     return true;
 }
 
+// Whether, in a mask for rows that have `at` positions behind them, everything up to
+// each new position can be read and nothing after it.
+bool lets_through(const engine::Tensor& m, const std::vector<std::size_t>& at, std::size_t take,
+                  std::size_t capacity) {
+    const std::size_t copies = m.size() / (take * capacity);  // 1 when it is shared
+    for (std::size_t i = 0; i < m.size(); ++i) {
+        const std::size_t row = i / (take * capacity) * at.size() / copies;
+        const std::size_t position = at[row] + i / capacity % take;
+        if ((m.data()[i] == 0.0f) != (i % capacity <= position)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -39,6 +55,19 @@ int main() {
     masks.get(41);
     check(masks.get(37).data() == kept, "a mask in use is not the one that goes");
     check(is_causal(masks.get(38), 38), "and one that went is built again");
+
+    using Shape = std::vector<std::size_t>;
+    const std::vector<std::size_t> apart = {2, 5, 0};
+    const engine::Tensor each = braid::decode_mask(apart, 3, 8, 2);
+    check(each.shape() == Shape({3, 2, 3, 8}) && lets_through(each, apart, 3, 8),
+          "rows at different positions have a mask each");
+
+    // Prompts always arrive together at position zero. One each was 786 MB, built on the
+    // host and sent to the card, for thirty-two of them a thousand positions long.
+    const std::vector<std::size_t> level = {0, 0, 0};
+    const engine::Tensor one = braid::decode_mask(level, 6, 8, 2);
+    check(one.shape() == Shape({6, 8}) && lets_through(one, level, 6, 8),
+          "and rows at the same one share it");
 
     std::printf(failures ? "%d failed\n" : "all passed\n", failures);
     return failures ? 1 : 0;

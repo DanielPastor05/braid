@@ -42,6 +42,35 @@ constexpr std::size_t kHeads = 6;  // 64 per head
 constexpr std::size_t kFeedForward = 1536;
 constexpr std::size_t kBlocks = 6;
 
+// The mask for `take` new positions in each of several rows, over a cache of `capacity`
+// positions, when row r already has at[r] of them behind it.
+//
+// One per row, (B, heads, take, capacity), repeated per head because the engine
+// broadcasts by suffix after dropping leading ones: a (B, 1, take, capacity) mask would
+// be rejected rather than expanded across the heads. Rows that are all at the same
+// position share one of (take, capacity), and prompts always are: they start at zero.
+//
+// The mask is *additive*: it is added to the scores before the softmax, so a position
+// that may be read contributes 0 and one that may not contributes -1e9. Filling it the
+// other way round -- ones for what is allowed -- type-checks, runs, and answers a
+// question nobody asked.
+inline engine::Tensor decode_mask(const std::vector<std::size_t>& at, std::size_t take,
+                                  std::size_t capacity, std::size_t heads) {
+    const bool level = std::all_of(at.begin(), at.end(), [&](std::size_t a) { return a == at[0]; });
+    const std::size_t copies = level ? 1 : at.size() * heads;
+    engine::Tensor mask = level ? engine::Tensor({take, capacity}, -1e9f, false)
+                                : engine::Tensor({at.size(), heads, take, capacity}, -1e9f, false);
+    float* out = mask.data();
+    for (std::size_t copy = 0; copy < copies; ++copy) {
+        for (std::size_t s = 0; s < take; ++s, out += capacity) {
+            // Row r's new position s sits at at[r]+s and may read every position up to
+            // and including itself.
+            std::fill_n(out, std::min(at[copy / heads] + s, capacity - 1) + 1, 0.0f);
+        }
+    }
+    return mask;
+}
+
 // Assembled by hand rather than through nn::Sequential, because a Transformer
 // block takes a mask as a second argument and Sequential::forward(input) has
 // nowhere to put it.
@@ -93,8 +122,8 @@ struct CharModel {
     // when every row is at the same position -- the arrangement this server
     // measured at 2% of steps.
     //
-    // The mask is (B, heads, S, capacity), built from each row's own absolute
-    // position. Attention runs over the full capacity because slicing the cache
+    // The mask is built from each row's own absolute position: see decode_mask.
+    // Attention runs over the full capacity because slicing the cache
     // would copy it every step, so the unwritten tail is zeros, and exp(0) is 1:
     // the mask is the only thing keeping positions that do not exist yet out of
     // the softmax.
@@ -131,28 +160,7 @@ struct CharModel {
 
         engine::Tensor h = embedding.forward(ids) + pos;
 
-        // One mask per row, repeated per head because the engine broadcasts by
-        // suffix after dropping leading ones: a (B, 1, S, capacity) mask would
-        // be rejected rather than expanded across the heads.
-        // The mask is *additive*: it is added to the scores before the softmax,
-        // so a position that may be read contributes 0 and one that may not
-        // contributes -1e9. Filling it the other way round -- ones for what is
-        // allowed -- type-checks, runs, and answers a question nobody asked.
-        engine::Tensor mask({batch, kHeads, take, capacity}, -1e9f, false);
-        {
-            float* out = mask.data();
-            for (std::size_t r = 0; r < batch; ++r) {
-                for (std::size_t s = 0; s < take; ++s) {
-                    // Row r's new position s sits at at[r]+s and may read every
-                    // position up to and including itself.
-                    const std::size_t reach = std::min(at[r] + s, capacity - 1);
-                    for (std::size_t h_i = 0; h_i < kHeads; ++h_i) {
-                        float* row = out + ((r * kHeads + h_i) * take + s) * capacity;
-                        std::fill_n(row, reach + 1, 0.0f);
-                    }
-                }
-            }
-        }
+        const engine::Tensor mask = decode_mask(at, take, capacity, kHeads);
 
         for (std::size_t b = 0; b < kBlocks; ++b) h = blocks[b].forward(h, caches[b], mask);
         return head.forward(h);
